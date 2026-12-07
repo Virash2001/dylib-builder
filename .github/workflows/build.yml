@@ -3,15 +3,26 @@ on: [workflow_dispatch, push]
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Clang and LLD
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Download iOS SDK
+        run: git clone --depth 1 https://github.com/theos/sdks.git
       - name: Compile PathRedirect.dylib
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
-            -miphoneos-version-min=15.0 \
+          SDK=$(find sdks -maxdepth 1 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
+          clang -target arm64-apple-ios15.0 \
+            -isysroot "$SDK" \
+            -fuse-ld=lld \
+            -shared \
+            -fobjc-arc \
             -install_name @rpath/PathRedirect.dylib \
-            -framework Foundation -lobjc redirect.m -o PathRedirect.dylib
+            -framework Foundation \
+            -lobjc \
+            redirect.m -o PathRedirect.dylib
+          file PathRedirect.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: PathRedirect
