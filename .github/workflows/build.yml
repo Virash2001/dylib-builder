@@ -3,12 +3,14 @@ on: [workflow_dispatch, push]
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Compile PathRedirect.dylib
         run: |
           xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
+            -miphoneos-version-min=15.0 \
+            -install_name @rpath/PathRedirect.dylib \
             -framework Foundation -lobjc redirect.m -o PathRedirect.dylib
       - uses: actions/upload-artifact@v4
         with:
