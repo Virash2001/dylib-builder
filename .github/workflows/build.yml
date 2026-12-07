@@ -1,0 +1,16 @@
+name: Build iOS Dylib
+on: [workflow_dispatch, push]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile PathRedirect.dylib
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
+            -framework Foundation -lobjc redirect.m -o PathRedirect.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PathRedirect
+          path: PathRedirect.dylib
