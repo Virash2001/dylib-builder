@@ -4,18 +4,79 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
-#include <mach-o/nlist.h>
-#include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <limits.h>
 
-#define STRIP_PTR(p) ((uintptr_t)(p) & 0x00007FFFFFFFFFFFULL)
+#ifndef LC_DYLD_CHAINED_FIXUPS
+#define LC_DYLD_CHAINED_FIXUPS 0x80000034
+#endif
+
+struct pr_dyld_chained_fixups_header {
+    uint32_t fixups_version;
+    uint32_t starts_offset;
+    uint32_t imports_offset;
+    uint32_t symbols_offset;
+    uint32_t imports_count;
+    uint32_t imports_format;
+    uint32_t symbols_format;
+};
+
+struct pr_dyld_chained_starts_in_image {
+    uint32_t seg_count;
+    uint32_t seg_info_offset[1];
+};
+
+struct pr_dyld_chained_starts_in_segment {
+    uint32_t size;
+    uint16_t page_size;
+    uint16_t pointer_format;
+    uint64_t segment_offset;
+    uint32_t max_valid_pointer;
+    uint16_t page_count;
+    uint16_t page_start[1];
+};
 
 static NSString *cachedDocPath = nil;
-static char *cachedDocUTF8 = NULL;
+static char *realLibPrefix = NULL;
+static size_t realLibPrefixLen = 0;
+static char *docLibPrefix = NULL;
+static char *logFilePath = NULL;
+static int loggedRedirects = 0;
 
-static NSArray<NSString *> *(*orig_NSSearchPathForDirectoriesInDomains)(NSSearchPathDirectory, NSSearchPathDomainMask, BOOL) = NULL;
-static NSString *(*orig_NSHomeDirectory)(void) = NULL;
-static char *(*orig_getenv)(const char *) = NULL;
+static void pr_log(const char *fmt, ...) {
+    if (!logFilePath) return;
+    FILE *f = fopen(logFilePath, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) {
+    if (!path || !realLibPrefix || !docLibPrefix) return path;
+    if (strncmp(path, realLibPrefix, realLibPrefixLen) == 0) {
+        char next = path[realLibPrefixLen];
+        if (next == '\0' || next == '/') {
+            snprintf(buf, bufsize, "%s%s", docLibPrefix, path + realLibPrefixLen);
+            if (loggedRedirects < 15) {
+                loggedRedirects++;
+                pr_log("[Redirect C] %s -> %s", path, buf);
+            }
+            return buf;
+        }
+    }
+    return path;
+}
 
 static NSString *GetRedirectedPath(NSSearchPathDirectory directory) {
     if (!cachedDocPath) return nil;
@@ -43,13 +104,14 @@ static NSArray<NSString *> *my_NSSearchPathForDirectoriesInDomains(NSSearchPathD
     if (domainMask & NSUserDomainMask) {
         NSString *redirected = GetRedirectedPath(directory);
         if (redirected) {
+            if (loggedRedirects < 15) {
+                loggedRedirects++;
+                pr_log("[Redirect SearchPath] dir=%lu -> %s", (unsigned long)directory, redirected.UTF8String);
+            }
             return @[redirected];
         }
     }
-    if (orig_NSSearchPathForDirectoriesInDomains) {
-        return orig_NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde);
-    }
-    return @[];
+    return NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde);
 }
 
 static NSString *my_NSHomeDirectory(void) {
@@ -58,17 +120,64 @@ static NSString *my_NSHomeDirectory(void) {
         GetRedirectedPath(NSApplicationSupportDirectory);
         return cachedDocPath;
     }
-    return orig_NSHomeDirectory ? orig_NSHomeDirectory() : @"";
+    return NSHomeDirectory();
 }
 
-static char *my_getenv(const char *name) {
-    if (name && strcmp(name, "HOME") == 0 && cachedDocUTF8) {
-        return cachedDocUTF8;
+static FILE *my_fopen(const char *path, const char *mode) {
+    char buf[PATH_MAX];
+    return fopen(redirect_c_path(path, buf, sizeof(buf)), mode);
+}
+
+static int my_open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
     }
-    return orig_getenv ? orig_getenv(name) : NULL;
+    char buf[PATH_MAX];
+    const char *rpath = redirect_c_path(path, buf, sizeof(buf));
+    if (oflag & O_CREAT) {
+        return open(rpath, oflag, mode);
+    }
+    return open(rpath, oflag);
 }
 
-static void write_got_slot(void **slot, void *new_val) {
+static int my_stat(const char *path, struct stat *st) {
+    char buf[PATH_MAX];
+    return stat(redirect_c_path(path, buf, sizeof(buf)), st);
+}
+
+static int my_lstat(const char *path, struct stat *st) {
+    char buf[PATH_MAX];
+    return lstat(redirect_c_path(path, buf, sizeof(buf)), st);
+}
+
+static int my_access(const char *path, int amode) {
+    char buf[PATH_MAX];
+    return access(redirect_c_path(path, buf, sizeof(buf)), amode);
+}
+
+static DIR *my_opendir(const char *path) {
+    char buf[PATH_MAX];
+    return opendir(redirect_c_path(path, buf, sizeof(buf)));
+}
+
+static void *lookup_replacement(const char *sym_name) {
+    if (!sym_name) return NULL;
+    if (strcmp(sym_name, "_NSSearchPathForDirectoriesInDomains") == 0) return (void *)my_NSSearchPathForDirectoriesInDomains;
+    if (strcmp(sym_name, "_NSHomeDirectory") == 0) return (void *)my_NSHomeDirectory;
+    if (strcmp(sym_name, "_fopen") == 0) return (void *)my_fopen;
+    if (strcmp(sym_name, "_open") == 0) return (void *)my_open;
+    if (strcmp(sym_name, "_stat") == 0) return (void *)my_stat;
+    if (strcmp(sym_name, "_lstat") == 0) return (void *)my_lstat;
+    if (strcmp(sym_name, "_access") == 0) return (void *)my_access;
+    if (strcmp(sym_name, "_opendir") == 0) return (void *)my_opendir;
+    return NULL;
+}
+
+static BOOL write_got_slot(void **slot, void *new_val) {
     uintptr_t addr = (uintptr_t)slot;
     uintptr_t page = addr & ~(uintptr_t)(vm_page_size - 1);
     kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE);
@@ -77,153 +186,227 @@ static void write_got_slot(void **slot, void *new_val) {
     }
     if (kr == KERN_SUCCESS) {
         *slot = new_val;
+        return YES;
     }
+    return NO;
 }
 
-static void rebind_image(const struct mach_header *header, intptr_t slide) {
-    if (!header || header->magic != MH_MAGIC_64) return;
+static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
 
+    uint32_t magic = 0;
+    if (fread(&magic, 4, 1, f) != 1) { fclose(f); return; }
+
+    uint64_t slice_offset = 0;
+    if (magic == 0xbebafeca) { // FAT_CIGAM
+        uint32_t nfat = 0;
+        fread(&nfat, 4, 1, f);
+        nfat = __builtin_bswap32(nfat);
+        for (uint32_t i = 0; i < nfat; i++) {
+            uint32_t arch[5];
+            if (fread(arch, 4, 5, f) != 5) break;
+            if (__builtin_bswap32(arch[0]) == 0x0100000c) { // CPU_TYPE_ARM64
+                slice_offset = __builtin_bswap32(arch[2]);
+                break;
+            }
+        }
+    }
+
+    fseek(f, (long)slice_offset, SEEK_SET);
+    struct mach_header_64 mh;
+    if (fread(&mh, sizeof(mh), 1, f) != 1 || mh.magic != MH_MAGIC_64) {
+        fclose(f);
+        return;
+    }
+
+    struct segment_command_64 segs[32];
+    uint32_t seg_count = 0;
+    uint32_t fixups_off = 0, fixups_size = 0;
+
+    long lc_pos = (long)(slice_offset + sizeof(struct mach_header_64));
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        fseek(f, lc_pos, SEEK_SET);
+        struct load_command lc;
+        if (fread(&lc, sizeof(lc), 1, f) != 1) break;
+
+        if (lc.cmd == LC_SEGMENT_64 && seg_count < 32) {
+            fseek(f, lc_pos, SEEK_SET);
+            fread(&segs[seg_count], sizeof(struct segment_command_64), 1, f);
+            seg_count++;
+        } else if (lc.cmd == LC_DYLD_CHAINED_FIXUPS) {
+            struct linkedit_data_command ldc;
+            fseek(f, lc_pos, SEEK_SET);
+            fread(&ldc, sizeof(ldc), 1, f);
+            fixups_off = ldc.dataoff;
+            fixups_size = ldc.datasize;
+        }
+        lc_pos += lc.cmdsize;
+    }
+
+    if (!fixups_off || !fixups_size) {
+        fclose(f);
+        return;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(fixups_size);
+    if (!buf) { fclose(f); return; }
+
+    fseek(f, (long)(slice_offset + fixups_off), SEEK_SET);
+    if (fread(buf, 1, fixups_size, f) != fixups_size) {
+        free(buf);
+        fclose(f);
+        return;
+    }
+
+    struct pr_dyld_chained_fixups_header *fh = (struct pr_dyld_chained_fixups_header *)buf;
+    struct pr_dyld_chained_starts_in_image *starts = (struct pr_dyld_chained_starts_in_image *)(buf + fh->starts_offset);
+    uint8_t *imports = buf + fh->imports_offset;
+    const char *symbols = (const char *)(buf + fh->symbols_offset);
+
+    int hooked_count = 0;
+    uint32_t max_segs = starts->seg_count < seg_count ? starts->seg_count : seg_count;
+
+    for (uint32_t s = 0; s < max_segs; s++) {
+        if (starts->seg_info_offset[s] == 0) continue;
+        struct pr_dyld_chained_starts_in_segment *seg_info =
+            (struct pr_dyld_chained_starts_in_segment *)((uint8_t *)starts + starts->seg_info_offset[s]);
+
+        for (uint16_t p = 0; p < seg_info->page_count; p++) {
+            uint16_t start = seg_info->page_start[p];
+            if (start == 0xFFFF) continue;
+
+            uint64_t file_pos = slice_offset + segs[s].fileoff + (uint64_t)p * seg_info->page_size + start;
+            uint64_t vm_off = seg_info->segment_offset + (uint64_t)p * seg_info->page_size + start;
+
+            while (1) {
+                uint64_t raw = 0;
+                fseek(f, (long)file_pos, SEEK_SET);
+                if (fread(&raw, 8, 1, f) != 1) break;
+
+                uint64_t bind = 0, next = 0, stride = 4;
+                uint32_t ordinal = 0;
+                uint16_t fmt = seg_info->pointer_format;
+
+                if (fmt == 1 || fmt == 7 || fmt == 12) {
+                    bind = (raw >> 62) & 1;
+                    next = (raw >> 51) & 0x7FF;
+                    stride = 8;
+                    ordinal = (fmt == 12) ? (uint32_t)(raw & 0xFFFFFF) : (uint32_t)(raw & 0xFFFF);
+                } else {
+                    bind = (raw >> 63) & 1;
+                    next = (raw >> 51) & 0xFFF;
+                    stride = 4;
+                    ordinal = (uint32_t)(raw & 0xFFFFFF);
+                }
+
+                if (bind && ordinal < fh->imports_count) {
+                    uint32_t name_off = 0;
+                    if (fh->imports_format == 1) {
+                        uint32_t imp = ((uint32_t *)imports)[ordinal];
+                        name_off = imp >> 9;
+                    } else if (fh->imports_format == 2) {
+                        uint32_t imp = ((uint32_t *)imports)[ordinal * 2];
+                        name_off = imp >> 9;
+                    } else if (fh->imports_format == 3) {
+                        uint64_t imp = ((uint64_t *)imports)[ordinal * 2];
+                        name_off = (uint32_t)(imp >> 32);
+                    }
+
+                    const char *sym_name = symbols + name_off;
+                    void *repl = lookup_replacement(sym_name);
+                    if (repl) {
+                        void **slot = (void **)((uintptr_t)header + vm_off);
+                        if (write_got_slot(slot, repl)) {
+                            hooked_count++;
+                            pr_log("  Hooked %s in %s", sym_name, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
+                        }
+                    }
+                }
+
+                if (next == 0) break;
+                file_pos += next * stride;
+                vm_off += next * stride;
+            }
+        }
+    }
+
+    pr_log("Scanned %s -> hooked %d symbols", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, hooked_count);
+    free(buf);
+    fclose(f);
+}
+
+static void on_image_added(const struct mach_header *header, intptr_t slide) {
+    if (!header || header->magic != MH_MAGIC_64) return;
     Dl_info info;
     if (!dladdr(header, &info) || !info.dli_fname) return;
     if (strstr(info.dli_fname, ".app/") == NULL) return;
     if (strstr(info.dli_fname, "PathRedirect") != NULL) return;
 
-    uintptr_t target_search = orig_NSSearchPathForDirectoriesInDomains ? STRIP_PTR(orig_NSSearchPathForDirectoriesInDomains) : 0;
-    uintptr_t target_home   = orig_NSHomeDirectory ? STRIP_PTR(orig_NSHomeDirectory) : 0;
-    uintptr_t target_getenv = orig_getenv ? STRIP_PTR(orig_getenv) : 0;
+    rebind_chained_fixups(header, info.dli_fname);
+}
 
-    struct symtab_command *symtab_cmd = NULL;
-    struct dysymtab_command *dysymtab_cmd = NULL;
-    struct segment_command_64 *linkedit_seg = NULL;
-
-    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        struct load_command *lc = (struct load_command *)cur;
-        if (lc->cmd == LC_SYMTAB) {
-            symtab_cmd = (struct symtab_command *)lc;
-        } else if (lc->cmd == LC_DYSYMTAB) {
-            dysymtab_cmd = (struct dysymtab_command *)lc;
-        } else if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
-                linkedit_seg = seg;
+@implementation NSString (PathRedirectTilde)
+- (NSString *)swz_stringByExpandingTildeInPath {
+    NSString *res = [self swz_stringByExpandingTildeInPath];
+    if (realLibPrefix && docLibPrefix && res) {
+        NSString *realPrefixStr = [NSString stringWithUTF8String:realLibPrefix];
+        if ([res hasPrefix:realPrefixStr]) {
+            NSString *rest = [res substringFromIndex:realPrefixStr.length];
+            if (rest.length == 0 || [rest hasPrefix:@"/"]) {
+                return [[NSString stringWithUTF8String:docLibPrefix] stringByAppendingString:rest];
             }
         }
-        cur += lc->cmdsize;
     }
-
-    uintptr_t linkedit_base = 0;
-    struct nlist_64 *symtab = NULL;
-    char *strtab = NULL;
-    uint32_t *indirect_symtab = NULL;
-
-    if (symtab_cmd && dysymtab_cmd && linkedit_seg && dysymtab_cmd->nindirectsyms > 0) {
-        linkedit_base = (uintptr_t)slide + linkedit_seg->vmaddr - linkedit_seg->fileoff;
-        symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
-        strtab = (char *)(linkedit_base + symtab_cmd->stroff);
-        indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
-    }
-
-    cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        struct load_command *lc = (struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, SEG_DATA) == 0 ||
-                strcmp(seg->segname, "__DATA_CONST") == 0 ||
-                strcmp(seg->segname, "__AUTH_CONST") == 0) {
-
-                struct section_64 *sects = (struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
-                for (uint32_t j = 0; j < seg->nsects; j++) {
-                    struct section_64 *sect = &sects[j];
-                    uint32_t type = sect->flags & SECTION_TYPE;
-                    BOOL is_ptr_sect = (type == S_LAZY_SYMBOL_POINTERS ||
-                                        type == S_NON_LAZY_SYMBOL_POINTERS ||
-                                        strncmp(sect->sectname, "__got", 5) == 0 ||
-                                        strncmp(sect->sectname, "__auth_got", 10) == 0 ||
-                                        strncmp(sect->sectname, "__la_symbol_ptr", 15) == 0 ||
-                                        strncmp(sect->sectname, "__nl_symbol_ptr", 15) == 0);
-                    if (!is_ptr_sect) continue;
-
-                    void **bindings = (void **)((uintptr_t)slide + sect->addr);
-                    uint32_t count = (uint32_t)(sect->size / sizeof(void *));
-
-                    for (uint32_t k = 0; k < count; k++) {
-                        uintptr_t val = STRIP_PTR(bindings[k]);
-                        if (target_search && val == target_search) {
-                            write_got_slot(&bindings[k], (void *)my_NSSearchPathForDirectoriesInDomains);
-                            continue;
-                        }
-                        if (target_home && val == target_home) {
-                            write_got_slot(&bindings[k], (void *)my_NSHomeDirectory);
-                            continue;
-                        }
-                        if (target_getenv && val == target_getenv) {
-                            write_got_slot(&bindings[k], (void *)my_getenv);
-                            continue;
-                        }
-
-                        if (indirect_symtab && (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS)) {
-                            uint32_t sym_idx = indirect_symtab[sect->reserved1 + k];
-                            if (sym_idx == INDIRECT_SYMBOL_ABS || sym_idx == INDIRECT_SYMBOL_LOCAL ||
-                                sym_idx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
-                            char *sym_name = strtab + symtab[sym_idx].n_un.n_strx;
-                            if (strcmp(sym_name, "_NSSearchPathForDirectoriesInDomains") == 0) {
-                                write_got_slot(&bindings[k], (void *)my_NSSearchPathForDirectoriesInDomains);
-                            } else if (strcmp(sym_name, "_NSHomeDirectory") == 0) {
-                                write_got_slot(&bindings[k], (void *)my_NSHomeDirectory);
-                            } else if (strcmp(sym_name, "_getenv") == 0) {
-                                write_got_slot(&bindings[k], (void *)my_getenv);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cur += lc->cmdsize;
-    }
+    return res;
 }
-
-static void init_path_redirect(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
-        cachedDocPath = [docs.firstObject.path copy];
-        if (cachedDocPath) {
-            cachedDocUTF8 = strdup(cachedDocPath.UTF8String);
-        }
-
-        orig_NSSearchPathForDirectoriesInDomains = dlsym(RTLD_DEFAULT, "NSSearchPathForDirectoriesInDomains");
-        orig_NSHomeDirectory = dlsym(RTLD_DEFAULT, "NSHomeDirectory");
-        orig_getenv = dlsym(RTLD_DEFAULT, "getenv");
-
-        Class cls = [NSFileManager class];
-        Method orig1 = class_getInstanceMethod(cls, @selector(URLsForDirectory:inDomains:));
-        Method swiz1 = class_getInstanceMethod(cls, @selector(swz_URLsForDirectory:inDomains:));
-        if (orig1 && swiz1) method_exchangeImplementations(orig1, swiz1);
-
-        Method orig2 = class_getInstanceMethod(cls, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:));
-        Method swiz2 = class_getInstanceMethod(cls, @selector(swz_URLForDirectory:inDomain:appropriateForURL:create:error:));
-        if (orig2 && swiz2) method_exchangeImplementations(orig2, swiz2);
-
-        if (cachedDocPath) {
-            GetRedirectedPath(NSCachesDirectory);
-            GetRedirectedPath(NSApplicationSupportDirectory);
-        }
-
-        _dyld_register_func_for_add_image(rebind_image);
-    });
-}
-
-__attribute__((constructor(101)))
-static void ctor_init(void) {
-    init_path_redirect();
-}
+@end
 
 @implementation NSFileManager (PathRedirect)
 
 + (void)load {
-    init_path_redirect();
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+        cachedDocPath = [docs.firstObject.path copy];
+
+        if (cachedDocPath) {
+            NSString *sandboxRoot = [cachedDocPath stringByDeletingLastPathComponent];
+            NSString *realLib = [sandboxRoot stringByAppendingPathComponent:@"Library"];
+            NSString *docLib = [cachedDocPath stringByAppendingPathComponent:@"Library"];
+            NSString *logPath = [cachedDocPath stringByAppendingPathComponent:@"PathRedirect.log"];
+
+            realLibPrefix = strdup(realLib.UTF8String);
+            realLibPrefixLen = strlen(realLibPrefix);
+            docLibPrefix = strdup(docLib.UTF8String);
+            logFilePath = strdup(logPath.UTF8String);
+
+            FILE *f = fopen(logFilePath, "w");
+            if (f) {
+                fprintf(f, "=== PathRedirect Init ===\nRealLib: %s\nDocLib: %s\n", realLibPrefix, docLibPrefix);
+                fclose(f);
+            }
+
+            GetRedirectedPath(NSCachesDirectory);
+            GetRedirectedPath(NSApplicationSupportDirectory);
+        }
+
+        Class fmCls = [NSFileManager class];
+        Method orig1 = class_getInstanceMethod(fmCls, @selector(URLsForDirectory:inDomains:));
+        Method swiz1 = class_getInstanceMethod(fmCls, @selector(swz_URLsForDirectory:inDomains:));
+        if (orig1 && swiz1) method_exchangeImplementations(orig1, swiz1);
+
+        Method orig2 = class_getInstanceMethod(fmCls, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:));
+        Method swiz2 = class_getInstanceMethod(fmCls, @selector(swz_URLForDirectory:inDomain:appropriateForURL:create:error:));
+        if (orig2 && swiz2) method_exchangeImplementations(orig2, swiz2);
+
+        Class strCls = [NSString class];
+        Method orig3 = class_getInstanceMethod(strCls, @selector(stringByExpandingTildeInPath));
+        Method swiz3 = class_getInstanceMethod(strCls, @selector(swz_stringByExpandingTildeInPath));
+        if (orig3 && swiz3) method_exchangeImplementations(orig3, swiz3);
+
+        _dyld_register_func_for_add_image(on_image_added);
+    });
 }
 
 - (NSArray<NSURL *> *)swz_URLsForDirectory:(NSSearchPathDirectory)directory inDomains:(NSSearchPathDomainMask)domainMask {
