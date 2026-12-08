@@ -250,10 +250,6 @@ static BOOL my_GXDataReady(id self, SEL _cmd) {
 static void my_GXEnsureData(id self, SEL _cmd, id completion) {
     BOOL ready = my_GXDataReady(self, sel_registerName("dataReady"));
     pr_log("[GXSessionConfig] ensureDataWithCompletion called (ready=%d)", ready);
-    if (ready && completion) {
-        ((void (*)(id, id))objc_msgSend)(completion, sel_registerName("invoke"));
-        return;
-    }
     if (orig_GXEnsureData) {
         orig_GXEnsureData(self, _cmd, completion);
     }
@@ -314,8 +310,7 @@ static void patch_gx_session_config(void) {
 
     Ivar dpIvar = class_getInstanceVariable(cfgCls, "_dataPath");
     if (dpIvar && newData) {
-        ptrdiff_t off = ivar_getOffset(dpIvar);
-        *(CFTypeRef *)((uint8_t *)(__bridge void *)cfg + off) = CFRetain((__bridge CFTypeRef)newData);
+        object_setIvar(cfg, dpIvar, newData);
     }
 
     BOOL dataExists = HasModdedDataDir();
@@ -335,9 +330,10 @@ static void patch_gx_session_config(void) {
 
     NSInteger newState = ((NSInteger (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("state"));
     BOOL newReady = orig_GXDataReady ? orig_GXDataReady(cfg, sel_registerName("dataReady")) : NO;
+    NSString *updatedDataPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("dataPath"));
     pr_log("=== GXSessionConfig After ===");
     pr_log("  state=%ld dataReady=%d", (long)newState, newReady);
-    pr_log("  newDataPath=%s", ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("dataPath")).UTF8String);
+    pr_log("  newDataPath=%s", updatedDataPath ? updatedDataPath.UTF8String : "(nil)");
 }
 
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
