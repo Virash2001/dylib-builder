@@ -1,10 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,10 +140,6 @@ static NSArray<NSString *> *my_NSSearchPathForDirectoriesInDomains(NSSearchPathD
     if (domainMask & NSUserDomainMask) {
         NSString *redirected = GetRedirectedPath(directory);
         if (redirected) {
-            if (loggedRedirects < 40) {
-                loggedRedirects++;
-                pr_log("[Redirect SearchPath] dir=%lu -> %s", (unsigned long)directory, redirected.UTF8String);
-            }
             return @[redirected];
         }
     }
@@ -225,6 +221,69 @@ static BOOL write_got_slot(void **slot, void *new_val) {
         return YES;
     }
     return NO;
+}
+
+static void inspect_got_framework(const char *path) {
+    pr_log("--- Inspecting Got.framework ---");
+    unsigned int cls_count = 0;
+    const char **classes = objc_copyClassNamesForImage(path, &cls_count);
+    pr_log("Got ObjC classes count: %u", cls_count);
+    if (classes) {
+        for (unsigned int i = 0; i < cls_count; i++) {
+            pr_log("Class: %s", classes[i]);
+            Class cls = objc_getClass(classes[i]);
+            if (cls) {
+                unsigned int mcount = 0;
+                Method *mlist = class_copyMethodList(cls, &mcount);
+                for (unsigned int m = 0; m < mcount; m++) {
+                    pr_log("  - %s", sel_getName(method_getName(mlist[m])));
+                }
+                if (mlist) free(mlist);
+
+                Class meta = object_getClass((id)cls);
+                unsigned int cmcount = 0;
+                Method *cmlist = class_copyMethodList(meta, &cmcount);
+                for (unsigned int m = 0; m < cmcount; m++) {
+                    pr_log("  + %s", sel_getName(method_getName(cmlist[m])));
+                }
+                if (cmlist) free(cmlist);
+            }
+        }
+        free(classes);
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz > 0 && sz < 10 * 1024 * 1024) {
+        uint8_t *data = (uint8_t *)malloc(sz);
+        if (data) {
+            fread(data, 1, sz, f);
+            long start = -1;
+            for (long i = 0; i < sz; i++) {
+                uint8_t c = data[i];
+                if (c >= 32 && c <= 126) {
+                    if (start < 0) start = i;
+                } else {
+                    if (start >= 0 && (i - start) >= 4 && (i - start) < 200) {
+                        data[i] = 0;
+                        const char *s = (const char *)(data + start);
+                        if (strstr(s, "Got") || strstr(s, "data") || strstr(s, "Support") ||
+                            strstr(s, "Resource") || strstr(s, "Bundle") || strstr(s, "rpf") ||
+                            strstr(s, "Caches") || strstr(s, "init")) {
+                            pr_log("Str: %s", s);
+                        }
+                    }
+                    start = -1;
+                }
+            }
+            free(data);
+        }
+    }
+    fclose(f);
+    pr_log("--- End Inspect Got ---");
 }
 
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
@@ -379,6 +438,10 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
     if (strstr(info.dli_fname, "PathRedirect") != NULL) return;
 
     rebind_chained_fixups(header, info.dli_fname);
+
+    if (strstr(info.dli_fname, "/Got.framework/") != NULL) {
+        inspect_got_framework(info.dli_fname);
+    }
 }
 
 static void swz_method(Class cls, SEL origSel, SEL swizSel) {
@@ -472,7 +535,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 
             FILE *f = fopen(logFilePath, "w");
             if (f) {
-                fprintf(f, "=== PathRedirect v4 Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
+                fprintf(f, "=== PathRedirect v5 Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
                         realLibPrefix1, realLibPrefix2 ? realLibPrefix2 : "(none)", docLibPrefix);
                 fclose(f);
             }
