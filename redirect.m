@@ -19,10 +19,6 @@
 #define LC_DYLD_CHAINED_FIXUPS 0x80000034
 #endif
 
-#ifndef S_MOD_INIT_FUNC_POINTERS
-#define S_MOD_INIT_FUNC_POINTERS 0x9
-#endif
-
 struct pr_dyld_chained_fixups_header {
     uint32_t fixups_version;
     uint32_t starts_offset;
@@ -49,6 +45,10 @@ struct pr_dyld_chained_starts_in_segment {
 };
 
 static NSString *cachedDocPath = nil;
+static NSString *nsRealLib1 = nil;
+static NSString *nsRealLib2 = nil;
+static NSString *nsDocLib = nil;
+
 static char *realLibPrefix1 = NULL;
 static size_t realLibPrefix1Len = 0;
 static char *realLibPrefix2 = NULL;
@@ -69,6 +69,28 @@ static void pr_log(const char *fmt, ...) {
     fclose(f);
 }
 
+static NSString *RewriteObjCPath(NSString *path, const char *tag) {
+    if (!path || !nsDocLib) return path;
+    NSString *matched = nil;
+    if (nsRealLib1 && [path hasPrefix:nsRealLib1]) {
+        matched = nsRealLib1;
+    } else if (nsRealLib2 && [path hasPrefix:nsRealLib2]) {
+        matched = nsRealLib2;
+    }
+    if (matched) {
+        NSString *rest = [path substringFromIndex:matched.length];
+        if (rest.length == 0 || [rest hasPrefix:@"/"]) {
+            NSString *rewritten = [nsDocLib stringByAppendingString:rest];
+            if (loggedRedirects < 40) {
+                loggedRedirects++;
+                pr_log("[%s] %s -> %s", tag, path.UTF8String, rewritten.UTF8String);
+            }
+            return rewritten;
+        }
+    }
+    return path;
+}
+
 static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) {
     if (!path || !docLibPrefix) return path;
 
@@ -83,7 +105,7 @@ static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) 
 
     if (matched_rest) {
         snprintf(buf, bufsize, "%s%s", docLibPrefix, matched_rest);
-        if (loggedRedirects < 20) {
+        if (loggedRedirects < 40) {
             loggedRedirects++;
             pr_log("[Redirect C] %s -> %s", path, buf);
         }
@@ -118,7 +140,7 @@ static NSArray<NSString *> *my_NSSearchPathForDirectoriesInDomains(NSSearchPathD
     if (domainMask & NSUserDomainMask) {
         NSString *redirected = GetRedirectedPath(directory);
         if (redirected) {
-            if (loggedRedirects < 20) {
+            if (loggedRedirects < 40) {
                 loggedRedirects++;
                 pr_log("[Redirect SearchPath] dir=%lu -> %s", (unsigned long)directory, redirected.UTF8String);
             }
@@ -203,68 +225,6 @@ static BOOL write_got_slot(void **slot, void *new_val) {
         return YES;
     }
     return NO;
-}
-
-static void reinit_got_framework(const struct mach_header *header, const char *path) {
-    if (!header || header->magic != MH_MAGIC_64) return;
-
-    intptr_t slide = 0;
-    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        struct load_command *lc = (struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, SEG_TEXT) == 0) {
-                slide = (intptr_t)((uintptr_t)header - seg->vmaddr);
-                break;
-            }
-        }
-        cur += lc->cmdsize;
-    }
-
-    int init_calls = 0;
-    cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        struct load_command *lc = (struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            struct section_64 *sects = (struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
-            for (uint32_t j = 0; j < seg->nsects; j++) {
-                struct section_64 *sect = &sects[j];
-                if ((sect->flags & SECTION_TYPE) == S_MOD_INIT_FUNC_POINTERS) {
-                    void (**funcs)(void) = (void (**)(void))(slide + sect->addr);
-                    uint32_t count = (uint32_t)(sect->size / sizeof(void *));
-                    pr_log("Got __mod_init_func count: %u", count);
-                    for (uint32_t k = 0; k < count; k++) {
-                        if (funcs[k]) {
-                            pr_log("Calling Got init_func[%u]...", k);
-                            funcs[k]();
-                            init_calls++;
-                        }
-                    }
-                }
-            }
-        }
-        cur += lc->cmdsize;
-    }
-
-    unsigned int cls_count = 0;
-    const char **classes = objc_copyClassNamesForImage(path, &cls_count);
-    if (classes) {
-        pr_log("Got ObjC classes: %u", cls_count);
-        for (unsigned int i = 0; i < cls_count; i++) {
-            pr_log("  Got class: %s", classes[i]);
-            Class cls = objc_getClass(classes[i]);
-            if (cls && class_getClassMethod(cls, sel_registerName("load"))) {
-                pr_log("  Calling +[%s load]...", classes[i]);
-                ((void (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("load"));
-                init_calls++;
-            }
-        }
-        free(classes);
-    }
-
-    pr_log("Got reinit finished (calls=%d)", init_calls);
 }
 
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
@@ -395,7 +355,6 @@ static void rebind_chained_fixups(const struct mach_header *header, const char *
                         void **slot = (void **)((uintptr_t)header + vm_off);
                         if (write_got_slot(slot, repl)) {
                             hooked_count++;
-                            pr_log("  Hooked %s in %s", sym_name, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
                         }
                     }
                 }
@@ -420,30 +379,59 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
     if (strstr(info.dli_fname, "PathRedirect") != NULL) return;
 
     rebind_chained_fixups(header, info.dli_fname);
+}
 
-    if (strstr(info.dli_fname, "/Got.framework/") != NULL) {
-        reinit_got_framework(header, info.dli_fname);
+static void swz_method(Class cls, SEL origSel, SEL swizSel) {
+    Method orig = class_getInstanceMethod(cls, origSel);
+    Method swiz = class_getInstanceMethod(cls, swizSel);
+    if (orig && swiz) {
+        method_exchangeImplementations(orig, swiz);
+    }
+}
+
+static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
+    Class meta = object_getClass((id)cls);
+    Method orig = class_getClassMethod(cls, origSel);
+    Method swiz = class_getClassMethod(cls, swizSel);
+    if (meta && orig && swiz) {
+        method_exchangeImplementations(orig, swiz);
     }
 }
 
 @implementation NSString (PathRedirectTilde)
 - (NSString *)swz_stringByExpandingTildeInPath {
     NSString *res = [self swz_stringByExpandingTildeInPath];
-    if (docLibPrefix && res) {
-        NSString *p1 = realLibPrefix1 ? [NSString stringWithUTF8String:realLibPrefix1] : nil;
-        NSString *p2 = realLibPrefix2 ? [NSString stringWithUTF8String:realLibPrefix2] : nil;
-        NSString *matched = nil;
-        if (p1 && [res hasPrefix:p1]) matched = p1;
-        else if (p2 && [res hasPrefix:p2]) matched = p2;
+    return RewriteObjCPath(res, "Rewrite Tilde");
+}
+@end
 
-        if (matched) {
-            NSString *rest = [res substringFromIndex:matched.length];
-            if (rest.length == 0 || [rest hasPrefix:@"/"]) {
-                return [[NSString stringWithUTF8String:docLibPrefix] stringByAppendingString:rest];
-            }
-        }
-    }
-    return res;
+@implementation NSURL (PathRedirectURL)
+- (instancetype)swz_initFileURLWithPath:(NSString *)path {
+    return [self swz_initFileURLWithPath:RewriteObjCPath(path, "Rewrite NSURL")];
+}
+- (instancetype)swz_initFileURLWithPath:(NSString *)path isDirectory:(BOOL)isDir {
+    return [self swz_initFileURLWithPath:RewriteObjCPath(path, "Rewrite NSURLDir") isDirectory:isDir];
+}
+@end
+
+@implementation NSData (PathRedirectData)
+- (instancetype)swz_initWithContentsOfFile:(NSString *)path {
+    return [self swz_initWithContentsOfFile:RewriteObjCPath(path, "Rewrite NSData")];
+}
+- (instancetype)swz_initWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)readOptionsMask error:(NSError * _Nullable *)errorPtr {
+    return [self swz_initWithContentsOfFile:RewriteObjCPath(path, "Rewrite NSDataOpt") options:readOptionsMask error:errorPtr];
+}
+@end
+
+@implementation NSFileHandle (PathRedirectHandle)
++ (instancetype)swz_fileHandleForReadingAtPath:(NSString *)path {
+    return [self swz_fileHandleForReadingAtPath:RewriteObjCPath(path, "Rewrite FHRead")];
+}
++ (instancetype)swz_fileHandleForWritingAtPath:(NSString *)path {
+    return [self swz_fileHandleForWritingAtPath:RewriteObjCPath(path, "Rewrite FHWrite")];
+}
++ (instancetype)swz_fileHandleForUpdatingAtPath:(NSString *)path {
+    return [self swz_fileHandleForUpdatingAtPath:RewriteObjCPath(path, "Rewrite FHUpdate")];
 }
 @end
 
@@ -461,15 +449,20 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
             NSString *docLib = [cachedDocPath stringByAppendingPathComponent:@"Library"];
             NSString *logPath = [cachedDocPath stringByAppendingPathComponent:@"PathRedirect.log"];
 
+            nsRealLib1 = [realLib copy];
+            nsDocLib = [docLib copy];
+
             realLibPrefix1 = strdup(realLib.UTF8String);
             realLibPrefix1Len = strlen(realLibPrefix1);
 
             if ([realLib hasPrefix:@"/var/"]) {
                 NSString *privLib = [@"/private" stringByAppendingString:realLib];
+                nsRealLib2 = [privLib copy];
                 realLibPrefix2 = strdup(privLib.UTF8String);
                 realLibPrefix2Len = strlen(realLibPrefix2);
             } else if ([realLib hasPrefix:@"/private/var/"]) {
                 NSString *varLib = [realLib substringFromIndex:8];
+                nsRealLib2 = [varLib copy];
                 realLibPrefix2 = strdup(varLib.UTF8String);
                 realLibPrefix2Len = strlen(realLibPrefix2);
             }
@@ -479,7 +472,7 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
 
             FILE *f = fopen(logFilePath, "w");
             if (f) {
-                fprintf(f, "=== PathRedirect Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
+                fprintf(f, "=== PathRedirect v4 Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
                         realLibPrefix1, realLibPrefix2 ? realLibPrefix2 : "(none)", docLibPrefix);
                 fclose(f);
             }
@@ -489,18 +482,31 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
         }
 
         Class fmCls = [NSFileManager class];
-        Method orig1 = class_getInstanceMethod(fmCls, @selector(URLsForDirectory:inDomains:));
-        Method swiz1 = class_getInstanceMethod(fmCls, @selector(swz_URLsForDirectory:inDomains:));
-        if (orig1 && swiz1) method_exchangeImplementations(orig1, swiz1);
+        swz_method(fmCls, @selector(URLsForDirectory:inDomains:), @selector(swz_URLsForDirectory:inDomains:));
+        swz_method(fmCls, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:), @selector(swz_URLForDirectory:inDomain:appropriateForURL:create:error:));
+        swz_method(fmCls, @selector(fileExistsAtPath:), @selector(swz_fileExistsAtPath:));
+        swz_method(fmCls, @selector(fileExistsAtPath:isDirectory:), @selector(swz_fileExistsAtPath:isDirectory:));
+        swz_method(fmCls, @selector(isReadableFileAtPath:), @selector(swz_isReadableFileAtPath:));
+        swz_method(fmCls, @selector(contentsOfDirectoryAtPath:error:), @selector(swz_contentsOfDirectoryAtPath:error:));
+        swz_method(fmCls, @selector(subpathsOfDirectoryAtPath:error:), @selector(swz_subpathsOfDirectoryAtPath:error:));
+        swz_method(fmCls, @selector(subpathsAtPath:), @selector(swz_subpathsAtPath:));
+        swz_method(fmCls, @selector(attributesOfItemAtPath:error:), @selector(swz_attributesOfItemAtPath:error:));
+        swz_method(fmCls, @selector(createDirectoryAtPath:withIntermediateDirectories:attributes:error:), @selector(swz_createDirectoryAtPath:withIntermediateDirectories:attributes:error:));
+        swz_method(fmCls, @selector(removeItemAtPath:error:), @selector(swz_removeItemAtPath:error:));
+        swz_method(fmCls, @selector(copyItemAtPath:toPath:error:), @selector(swz_copyItemAtPath:toPath:error:));
+        swz_method(fmCls, @selector(moveItemAtPath:toPath:error:), @selector(swz_moveItemAtPath:toPath:error:));
+        swz_method(fmCls, @selector(contentsAtPath:), @selector(swz_contentsAtPath:));
+        swz_method(fmCls, @selector(enumeratorAtPath:), @selector(swz_enumeratorAtPath:));
 
-        Method orig2 = class_getInstanceMethod(fmCls, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:));
-        Method swiz2 = class_getInstanceMethod(fmCls, @selector(swz_URLForDirectory:inDomain:appropriateForURL:create:error:));
-        if (orig2 && swiz2) method_exchangeImplementations(orig2, swiz2);
+        swz_method([NSString class], @selector(stringByExpandingTildeInPath), @selector(swz_stringByExpandingTildeInPath));
+        swz_method([NSURL class], @selector(initFileURLWithPath:), @selector(swz_initFileURLWithPath:));
+        swz_method([NSURL class], @selector(initFileURLWithPath:isDirectory:), @selector(swz_initFileURLWithPath:isDirectory:));
+        swz_method([NSData class], @selector(initWithContentsOfFile:), @selector(swz_initWithContentsOfFile:));
+        swz_method([NSData class], @selector(initWithContentsOfFile:options:error:), @selector(swz_initWithContentsOfFile:options:error:));
 
-        Class strCls = [NSString class];
-        Method orig3 = class_getInstanceMethod(strCls, @selector(stringByExpandingTildeInPath));
-        Method swiz3 = class_getInstanceMethod(strCls, @selector(swz_stringByExpandingTildeInPath));
-        if (orig3 && swiz3) method_exchangeImplementations(orig3, swiz3);
+        swz_class_method([NSFileHandle class], @selector(fileHandleForReadingAtPath:), @selector(swz_fileHandleForReadingAtPath:));
+        swz_class_method([NSFileHandle class], @selector(fileHandleForWritingAtPath:), @selector(swz_fileHandleForWritingAtPath:));
+        swz_class_method([NSFileHandle class], @selector(fileHandleForUpdatingAtPath:), @selector(swz_fileHandleForUpdatingAtPath:));
 
         _dyld_register_func_for_add_image(on_image_added);
     });
@@ -528,6 +534,58 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
         }
     }
     return [self swz_URLForDirectory:directory inDomain:domain appropriateForURL:url create:shouldCreate error:error];
+}
+
+- (BOOL)swz_fileExistsAtPath:(NSString *)path {
+    return [self swz_fileExistsAtPath:RewriteObjCPath(path, "FM exists")];
+}
+
+- (BOOL)swz_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
+    return [self swz_fileExistsAtPath:RewriteObjCPath(path, "FM existsDir") isDirectory:isDirectory];
+}
+
+- (BOOL)swz_isReadableFileAtPath:(NSString *)path {
+    return [self swz_isReadableFileAtPath:RewriteObjCPath(path, "FM readable")];
+}
+
+- (NSArray<NSString *> *)swz_contentsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
+    return [self swz_contentsOfDirectoryAtPath:RewriteObjCPath(path, "FM dir") error:error];
+}
+
+- (NSArray<NSString *> *)swz_subpathsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
+    return [self swz_subpathsOfDirectoryAtPath:RewriteObjCPath(path, "FM subpathsErr") error:error];
+}
+
+- (NSArray<NSString *> *)swz_subpathsAtPath:(NSString *)path {
+    return [self swz_subpathsAtPath:RewriteObjCPath(path, "FM subpaths")];
+}
+
+- (NSDictionary<NSFileAttributeKey, id> *)swz_attributesOfItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
+    return [self swz_attributesOfItemAtPath:RewriteObjCPath(path, "FM attrs") error:error];
+}
+
+- (BOOL)swz_createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes error:(NSError * _Nullable *)error {
+    return [self swz_createDirectoryAtPath:RewriteObjCPath(path, "FM mkdir") withIntermediateDirectories:createIntermediates attributes:attributes error:error];
+}
+
+- (BOOL)swz_removeItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
+    return [self swz_removeItemAtPath:RewriteObjCPath(path, "FM rm") error:error];
+}
+
+- (BOOL)swz_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError * _Nullable *)error {
+    return [self swz_copyItemAtPath:RewriteObjCPath(srcPath, "FM cpSrc") toPath:RewriteObjCPath(dstPath, "FM cpDst") error:error];
+}
+
+- (BOOL)swz_moveItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError * _Nullable *)error {
+    return [self swz_moveItemAtPath:RewriteObjCPath(srcPath, "FM mvSrc") toPath:RewriteObjCPath(dstPath, "FM mvDst") error:error];
+}
+
+- (NSData *)swz_contentsAtPath:(NSString *)path {
+    return [self swz_contentsAtPath:RewriteObjCPath(path, "FM contents")];
+}
+
+- (NSDirectoryEnumerator<NSString *> *)swz_enumeratorAtPath:(NSString *)path {
+    return [self swz_enumeratorAtPath:RewriteObjCPath(path, "FM enum")];
 }
 
 @end
