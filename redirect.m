@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -16,6 +17,10 @@
 
 #ifndef LC_DYLD_CHAINED_FIXUPS
 #define LC_DYLD_CHAINED_FIXUPS 0x80000034
+#endif
+
+#ifndef S_MOD_INIT_FUNC_POINTERS
+#define S_MOD_INIT_FUNC_POINTERS 0x9
 #endif
 
 struct pr_dyld_chained_fixups_header {
@@ -44,8 +49,10 @@ struct pr_dyld_chained_starts_in_segment {
 };
 
 static NSString *cachedDocPath = nil;
-static char *realLibPrefix = NULL;
-static size_t realLibPrefixLen = 0;
+static char *realLibPrefix1 = NULL;
+static size_t realLibPrefix1Len = 0;
+static char *realLibPrefix2 = NULL;
+static size_t realLibPrefix2Len = 0;
 static char *docLibPrefix = NULL;
 static char *logFilePath = NULL;
 static int loggedRedirects = 0;
@@ -63,17 +70,24 @@ static void pr_log(const char *fmt, ...) {
 }
 
 static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) {
-    if (!path || !realLibPrefix || !docLibPrefix) return path;
-    if (strncmp(path, realLibPrefix, realLibPrefixLen) == 0) {
-        char next = path[realLibPrefixLen];
-        if (next == '\0' || next == '/') {
-            snprintf(buf, bufsize, "%s%s", docLibPrefix, path + realLibPrefixLen);
-            if (loggedRedirects < 15) {
-                loggedRedirects++;
-                pr_log("[Redirect C] %s -> %s", path, buf);
-            }
-            return buf;
+    if (!path || !docLibPrefix) return path;
+
+    const char *matched_rest = NULL;
+    if (realLibPrefix1 && strncmp(path, realLibPrefix1, realLibPrefix1Len) == 0) {
+        char next = path[realLibPrefix1Len];
+        if (next == '\0' || next == '/') matched_rest = path + realLibPrefix1Len;
+    } else if (realLibPrefix2 && strncmp(path, realLibPrefix2, realLibPrefix2Len) == 0) {
+        char next = path[realLibPrefix2Len];
+        if (next == '\0' || next == '/') matched_rest = path + realLibPrefix2Len;
+    }
+
+    if (matched_rest) {
+        snprintf(buf, bufsize, "%s%s", docLibPrefix, matched_rest);
+        if (loggedRedirects < 20) {
+            loggedRedirects++;
+            pr_log("[Redirect C] %s -> %s", path, buf);
         }
+        return buf;
     }
     return path;
 }
@@ -104,7 +118,7 @@ static NSArray<NSString *> *my_NSSearchPathForDirectoriesInDomains(NSSearchPathD
     if (domainMask & NSUserDomainMask) {
         NSString *redirected = GetRedirectedPath(directory);
         if (redirected) {
-            if (loggedRedirects < 15) {
+            if (loggedRedirects < 20) {
                 loggedRedirects++;
                 pr_log("[Redirect SearchPath] dir=%lu -> %s", (unsigned long)directory, redirected.UTF8String);
             }
@@ -191,6 +205,68 @@ static BOOL write_got_slot(void **slot, void *new_val) {
     return NO;
 }
 
+static void reinit_got_framework(const struct mach_header *header, const char *path) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+
+    intptr_t slide = 0;
+    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_TEXT) == 0) {
+                slide = (intptr_t)((uintptr_t)header - seg->vmaddr);
+                break;
+            }
+        }
+        cur += lc->cmdsize;
+    }
+
+    int init_calls = 0;
+    cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            struct section_64 *sects = (struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
+            for (uint32_t j = 0; j < seg->nsects; j++) {
+                struct section_64 *sect = &sects[j];
+                if ((sect->flags & SECTION_TYPE) == S_MOD_INIT_FUNC_POINTERS) {
+                    void (**funcs)(void) = (void (**)(void))(slide + sect->addr);
+                    uint32_t count = (uint32_t)(sect->size / sizeof(void *));
+                    pr_log("Got __mod_init_func count: %u", count);
+                    for (uint32_t k = 0; k < count; k++) {
+                        if (funcs[k]) {
+                            pr_log("Calling Got init_func[%u]...", k);
+                            funcs[k]();
+                            init_calls++;
+                        }
+                    }
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+
+    unsigned int cls_count = 0;
+    const char **classes = objc_copyClassNamesForImage(path, &cls_count);
+    if (classes) {
+        pr_log("Got ObjC classes: %u", cls_count);
+        for (unsigned int i = 0; i < cls_count; i++) {
+            pr_log("  Got class: %s", classes[i]);
+            Class cls = objc_getClass(classes[i]);
+            if (cls && class_getClassMethod(cls, sel_registerName("load"))) {
+                pr_log("  Calling +[%s load]...", classes[i]);
+                ((void (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("load"));
+                init_calls++;
+            }
+        }
+        free(classes);
+    }
+
+    pr_log("Got reinit finished (calls=%d)", init_calls);
+}
+
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return;
@@ -199,14 +275,14 @@ static void rebind_chained_fixups(const struct mach_header *header, const char *
     if (fread(&magic, 4, 1, f) != 1) { fclose(f); return; }
 
     uint64_t slice_offset = 0;
-    if (magic == 0xbebafeca) { // FAT_CIGAM
+    if (magic == 0xbebafeca) {
         uint32_t nfat = 0;
         fread(&nfat, 4, 1, f);
         nfat = __builtin_bswap32(nfat);
         for (uint32_t i = 0; i < nfat; i++) {
             uint32_t arch[5];
             if (fread(arch, 4, 5, f) != 5) break;
-            if (__builtin_bswap32(arch[0]) == 0x0100000c) { // CPU_TYPE_ARM64
+            if (__builtin_bswap32(arch[0]) == 0x0100000c) {
                 slice_offset = __builtin_bswap32(arch[2]);
                 break;
             }
@@ -344,15 +420,24 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
     if (strstr(info.dli_fname, "PathRedirect") != NULL) return;
 
     rebind_chained_fixups(header, info.dli_fname);
+
+    if (strstr(info.dli_fname, "/Got.framework/") != NULL) {
+        reinit_got_framework(header, info.dli_fname);
+    }
 }
 
 @implementation NSString (PathRedirectTilde)
 - (NSString *)swz_stringByExpandingTildeInPath {
     NSString *res = [self swz_stringByExpandingTildeInPath];
-    if (realLibPrefix && docLibPrefix && res) {
-        NSString *realPrefixStr = [NSString stringWithUTF8String:realLibPrefix];
-        if ([res hasPrefix:realPrefixStr]) {
-            NSString *rest = [res substringFromIndex:realPrefixStr.length];
+    if (docLibPrefix && res) {
+        NSString *p1 = realLibPrefix1 ? [NSString stringWithUTF8String:realLibPrefix1] : nil;
+        NSString *p2 = realLibPrefix2 ? [NSString stringWithUTF8String:realLibPrefix2] : nil;
+        NSString *matched = nil;
+        if (p1 && [res hasPrefix:p1]) matched = p1;
+        else if (p2 && [res hasPrefix:p2]) matched = p2;
+
+        if (matched) {
+            NSString *rest = [res substringFromIndex:matched.length];
             if (rest.length == 0 || [rest hasPrefix:@"/"]) {
                 return [[NSString stringWithUTF8String:docLibPrefix] stringByAppendingString:rest];
             }
@@ -376,14 +461,26 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
             NSString *docLib = [cachedDocPath stringByAppendingPathComponent:@"Library"];
             NSString *logPath = [cachedDocPath stringByAppendingPathComponent:@"PathRedirect.log"];
 
-            realLibPrefix = strdup(realLib.UTF8String);
-            realLibPrefixLen = strlen(realLibPrefix);
+            realLibPrefix1 = strdup(realLib.UTF8String);
+            realLibPrefix1Len = strlen(realLibPrefix1);
+
+            if ([realLib hasPrefix:@"/var/"]) {
+                NSString *privLib = [@"/private" stringByAppendingString:realLib];
+                realLibPrefix2 = strdup(privLib.UTF8String);
+                realLibPrefix2Len = strlen(realLibPrefix2);
+            } else if ([realLib hasPrefix:@"/private/var/"]) {
+                NSString *varLib = [realLib substringFromIndex:8];
+                realLibPrefix2 = strdup(varLib.UTF8String);
+                realLibPrefix2Len = strlen(realLibPrefix2);
+            }
+
             docLibPrefix = strdup(docLib.UTF8String);
             logFilePath = strdup(logPath.UTF8String);
 
             FILE *f = fopen(logFilePath, "w");
             if (f) {
-                fprintf(f, "=== PathRedirect Init ===\nRealLib: %s\nDocLib: %s\n", realLibPrefix, docLibPrefix);
+                fprintf(f, "=== PathRedirect Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
+                        realLibPrefix1, realLibPrefix2 ? realLibPrefix2 : "(none)", docLibPrefix);
                 fclose(f);
             }
 
