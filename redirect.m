@@ -6,19 +6,13 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <string.h>
-#include <stdlib.h>
 
+static NSString *cachedDocPath = nil;
 static NSArray<NSString *> *(*orig_NSSearchPathForDirectoriesInDomains)(NSSearchPathDirectory, NSSearchPathDomainMask, BOOL) = NULL;
 static NSString *(*orig_NSHomeDirectory)(void) = NULL;
 
-static NSString *GetDocPath(void) {
-    NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
-    return docs.firstObject.path;
-}
-
 static NSString *GetRedirectedPath(NSSearchPathDirectory directory) {
-    NSString *docPath = GetDocPath();
-    if (!docPath) return nil;
+    if (!cachedDocPath) return nil;
 
     NSString *subpath = nil;
     if (directory == NSCachesDirectory) {
@@ -31,7 +25,7 @@ static NSString *GetRedirectedPath(NSSearchPathDirectory directory) {
         return nil;
     }
 
-    NSString *targetPath = [docPath stringByAppendingPathComponent:subpath];
+    NSString *targetPath = [cachedDocPath stringByAppendingPathComponent:subpath];
     [[NSFileManager defaultManager] createDirectoryAtPath:targetPath
                               withIntermediateDirectories:YES
                                                attributes:nil
@@ -53,17 +47,20 @@ static NSArray<NSString *> *my_NSSearchPathForDirectoriesInDomains(NSSearchPathD
 }
 
 static NSString *my_NSHomeDirectory(void) {
-    NSString *docPath = GetDocPath();
-    if (docPath) {
+    if (cachedDocPath) {
         GetRedirectedPath(NSCachesDirectory);
         GetRedirectedPath(NSApplicationSupportDirectory);
-        return docPath;
+        return cachedDocPath;
     }
     return orig_NSHomeDirectory ? orig_NSHomeDirectory() : @"";
 }
 
 static void rebind_image(const struct mach_header *header, intptr_t slide) {
     if (!header || header->magic != MH_MAGIC_64) return;
+
+    Dl_info info;
+    if (!dladdr(header, &info) || !info.dli_fname) return;
+    if (strstr(info.dli_fname, ".app/") == NULL) return;
 
     struct symtab_command *symtab_cmd = NULL;
     struct dysymtab_command *dysymtab_cmd = NULL;
@@ -98,8 +95,7 @@ static void rebind_image(const struct mach_header *header, intptr_t slide) {
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *seg = (struct segment_command_64 *)lc;
             if (strcmp(seg->segname, SEG_DATA) == 0 ||
-                strcmp(seg->segname, "__DATA_CONST") == 0 ||
-                strcmp(seg->segname, "__AUTH_CONST") == 0) {
+                strcmp(seg->segname, "__DATA_CONST") == 0) {
 
                 struct section_64 *sects = (struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
                 for (uint32_t j = 0; j < seg->nsects; j++) {
@@ -118,13 +114,19 @@ static void rebind_image(const struct mach_header *header, intptr_t slide) {
 
                         char *sym_name = strtab + symtab[sym_idx].n_un.n_strx;
                         if (strcmp(sym_name, "_NSSearchPathForDirectoriesInDomains") == 0) {
-                            vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)sect->size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            kern_return_t err = vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)sect->size, false, VM_PROT_READ | VM_PROT_WRITE);
+                            if (err != KERN_SUCCESS) {
+                                vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)sect->size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            }
                             if (!orig_NSSearchPathForDirectoriesInDomains) {
                                 orig_NSSearchPathForDirectoriesInDomains = bindings[k];
                             }
                             bindings[k] = (void *)my_NSSearchPathForDirectoriesInDomains;
                         } else if (strcmp(sym_name, "_NSHomeDirectory") == 0) {
-                            vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)sect->size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            kern_return_t err = vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)sect->size, false, VM_PROT_READ | VM_PROT_WRITE);
+                            if (err != KERN_SUCCESS) {
+                                vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)sect->size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            }
                             if (!orig_NSHomeDirectory) {
                                 orig_NSHomeDirectory = bindings[k];
                             }
@@ -143,6 +145,9 @@ static void rebind_image(const struct mach_header *header, intptr_t slide) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+        cachedDocPath = [docs.firstObject.path copy];
+
         orig_NSSearchPathForDirectoriesInDomains = dlsym(RTLD_DEFAULT, "NSSearchPathForDirectoriesInDomains");
         orig_NSHomeDirectory = dlsym(RTLD_DEFAULT, "NSHomeDirectory");
 
@@ -155,10 +160,7 @@ static void rebind_image(const struct mach_header *header, intptr_t slide) {
         Method swiz2 = class_getInstanceMethod(cls, @selector(swz_URLForDirectory:inDomain:appropriateForURL:create:error:));
         if (orig2 && swiz2) method_exchangeImplementations(orig2, swiz2);
 
-        NSString *docPath = GetDocPath();
-        if (docPath) {
-            setenv("CFFIXED_USER_HOME", docPath.UTF8String, 1);
-            setenv("HOME", docPath.UTF8String, 1);
+        if (cachedDocPath) {
             GetRedirectedPath(NSCachesDirectory);
             GetRedirectedPath(NSApplicationSupportDirectory);
         }
