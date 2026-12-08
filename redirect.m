@@ -1,10 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
-#include <mach-o/nlist.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +57,9 @@ static char *docLibPrefix = NULL;
 static char *logFilePath = NULL;
 static int loggedRedirects = 0;
 
+static BOOL (*orig_GXDataReady)(id, SEL) = NULL;
+static void (*orig_GXEnsureData)(id, SEL, id) = NULL;
+
 static void pr_log(const char *fmt, ...) {
     if (!logFilePath) return;
     FILE *f = fopen(logFilePath, "a");
@@ -81,7 +84,7 @@ static NSString *RewriteObjCPath(NSString *path, const char *tag) {
         NSString *rest = [path substringFromIndex:matched.length];
         if (rest.length == 0 || [rest hasPrefix:@"/"]) {
             NSString *rewritten = [nsDocLib stringByAppendingString:rest];
-            if (loggedRedirects < 40) {
+            if (tag && loggedRedirects < 40) {
                 loggedRedirects++;
                 pr_log("[%s] %s -> %s", tag, path.UTF8String, rewritten.UTF8String);
             }
@@ -223,67 +226,118 @@ static BOOL write_got_slot(void **slot, void *new_val) {
     return NO;
 }
 
-static void inspect_got_framework(const char *path) {
-    pr_log("--- Inspecting Got.framework ---");
-    unsigned int cls_count = 0;
-    const char **classes = objc_copyClassNamesForImage(path, &cls_count);
-    pr_log("Got ObjC classes count: %u", cls_count);
-    if (classes) {
-        for (unsigned int i = 0; i < cls_count; i++) {
-            pr_log("Class: %s", classes[i]);
-            Class cls = objc_getClass(classes[i]);
-            if (cls) {
-                unsigned int mcount = 0;
-                Method *mlist = class_copyMethodList(cls, &mcount);
-                for (unsigned int m = 0; m < mcount; m++) {
-                    pr_log("  - %s", sel_getName(method_getName(mlist[m])));
-                }
-                if (mlist) free(mlist);
+static BOOL HasModdedDataDir(void) {
+    if (!nsDocLib) return NO;
+    NSString *dataDir = [nsDocLib stringByAppendingPathComponent:@"Application Support/Got/data"];
+    BOOL isDir = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:dataDir isDirectory:&isDir] && isDir) {
+        NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dataDir error:nil];
+        return items.count > 0;
+    }
+    return NO;
+}
 
-                Class meta = object_getClass((id)cls);
-                unsigned int cmcount = 0;
-                Method *cmlist = class_copyMethodList(meta, &cmcount);
-                for (unsigned int m = 0; m < cmcount; m++) {
-                    pr_log("  + %s", sel_getName(method_getName(cmlist[m])));
-                }
-                if (cmlist) free(cmlist);
-            }
-        }
-        free(classes);
+static BOOL my_GXDataReady(id self, SEL _cmd) {
+    BOOL orig = orig_GXDataReady ? orig_GXDataReady(self, _cmd) : NO;
+    if (!orig && HasModdedDataDir()) {
+        pr_log("[GXSessionConfig] dataReady was NO, forcing YES");
+        return YES;
+    }
+    pr_log("[GXSessionConfig] dataReady -> %d", orig);
+    return orig;
+}
+
+static void my_GXEnsureData(id self, SEL _cmd, id completion) {
+    BOOL ready = my_GXDataReady(self, sel_registerName("dataReady"));
+    pr_log("[GXSessionConfig] ensureDataWithCompletion called (ready=%d)", ready);
+    if (ready && completion) {
+        ((void (*)(id, id))objc_msgSend)(completion, sel_registerName("invoke"));
+        return;
+    }
+    if (orig_GXEnsureData) {
+        orig_GXEnsureData(self, _cmd, completion);
+    }
+}
+
+static void patch_gx_session_config(void) {
+    Class cfgCls = objc_getClass("GXSessionConfig");
+    if (!cfgCls) {
+        pr_log("[GXSessionConfig] class not found");
+        return;
     }
 
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz > 0 && sz < 10 * 1024 * 1024) {
-        uint8_t *data = (uint8_t *)malloc(sz);
-        if (data) {
-            fread(data, 1, sz, f);
-            long start = -1;
-            for (long i = 0; i < sz; i++) {
-                uint8_t c = data[i];
-                if (c >= 32 && c <= 126) {
-                    if (start < 0) start = i;
-                } else {
-                    if (start >= 0 && (i - start) >= 4 && (i - start) < 200) {
-                        data[i] = 0;
-                        const char *s = (const char *)(data + start);
-                        if (strstr(s, "Got") || strstr(s, "data") || strstr(s, "Support") ||
-                            strstr(s, "Resource") || strstr(s, "Bundle") || strstr(s, "rpf") ||
-                            strstr(s, "Caches") || strstr(s, "init")) {
-                            pr_log("Str: %s", s);
-                        }
-                    }
-                    start = -1;
-                }
-            }
-            free(data);
-        }
+    Method mReady = class_getInstanceMethod(cfgCls, sel_registerName("dataReady"));
+    if (mReady && !orig_GXDataReady) {
+        orig_GXDataReady = (BOOL (*)(id, SEL))method_getImplementation(mReady);
+        method_setImplementation(mReady, (IMP)my_GXDataReady);
     }
-    fclose(f);
-    pr_log("--- End Inspect Got ---");
+
+    Method mEnsure = class_getInstanceMethod(cfgCls, sel_registerName("ensureDataWithCompletion:"));
+    if (mEnsure && !orig_GXEnsureData) {
+        orig_GXEnsureData = (void (*)(id, SEL, id))method_getImplementation(mEnsure);
+        method_setImplementation(mEnsure, (IMP)my_GXEnsureData);
+    }
+
+    id cfg = ((id (*)(id, SEL))objc_msgSend)((id)cfgCls, sel_registerName("shared"));
+    if (!cfg) {
+        pr_log("[GXSessionConfig] shared instance is nil");
+        return;
+    }
+
+    NSString *basePath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("basePath"));
+    NSString *dataPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("dataPath"));
+    NSString *sentinelPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("sentinelPath"));
+    NSString *zipPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("zipPath"));
+    NSString *resumePath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("resumeDataPath"));
+    NSString *tokenPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("tokenPath"));
+    NSInteger oldState = ((NSInteger (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("state"));
+    BOOL oldReady = orig_GXDataReady ? orig_GXDataReady(cfg, sel_registerName("dataReady")) : NO;
+
+    pr_log("=== GXSessionConfig Before ===");
+    pr_log("  state=%ld dataReady=%d", (long)oldState, oldReady);
+    pr_log("  basePath=%s", basePath ? basePath.UTF8String : "(nil)");
+    pr_log("  dataPath=%s", dataPath ? dataPath.UTF8String : "(nil)");
+    pr_log("  sentinelPath=%s", sentinelPath ? sentinelPath.UTF8String : "(nil)");
+
+    NSString *newBase = RewriteObjCPath(basePath, NULL);
+    NSString *newData = RewriteObjCPath(dataPath, NULL);
+    NSString *newSentinel = RewriteObjCPath(sentinelPath, NULL);
+    NSString *newZip = RewriteObjCPath(zipPath, NULL);
+    NSString *newResume = RewriteObjCPath(resumePath, NULL);
+    NSString *newToken = RewriteObjCPath(tokenPath, NULL);
+
+    if (newBase) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setBasePath:"), newBase);
+    if (newSentinel) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setSentinelPath:"), newSentinel);
+    if (newZip) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setZipPath:"), newZip);
+    if (newResume) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setResumeDataPath:"), newResume);
+    if (newToken) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setTokenPath:"), newToken);
+
+    Ivar dpIvar = class_getInstanceVariable(cfgCls, "_dataPath");
+    if (dpIvar && newData) {
+        ptrdiff_t off = ivar_getOffset(dpIvar);
+        *(CFTypeRef *)((uint8_t *)(__bridge void *)cfg + off) = CFRetain((__bridge CFTypeRef)newData);
+    }
+
+    BOOL dataExists = HasModdedDataDir();
+    BOOL sentinelExists = newSentinel ? [[NSFileManager defaultManager] fileExistsAtPath:newSentinel] : NO;
+    pr_log("  dataExists=%d sentinelExists=%d", dataExists, sentinelExists);
+
+    if (dataExists && !sentinelExists && newSentinel) {
+        BOOL created = [[NSFileManager defaultManager] createFileAtPath:newSentinel contents:[NSData data] attributes:nil];
+        pr_log("  Created sentinel at %s -> %d", newSentinel.UTF8String, created);
+    }
+
+    ((void (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("_startValidation"));
+    dispatch_queue_t q = ((dispatch_queue_t (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("stateQueue"));
+    if (q) {
+        dispatch_sync(q, ^{});
+    }
+
+    NSInteger newState = ((NSInteger (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("state"));
+    BOOL newReady = orig_GXDataReady ? orig_GXDataReady(cfg, sel_registerName("dataReady")) : NO;
+    pr_log("=== GXSessionConfig After ===");
+    pr_log("  state=%ld dataReady=%d", (long)newState, newReady);
+    pr_log("  newDataPath=%s", ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("dataPath")).UTF8String);
 }
 
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
@@ -440,7 +494,7 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
     rebind_chained_fixups(header, info.dli_fname);
 
     if (strstr(info.dli_fname, "/Got.framework/") != NULL) {
-        inspect_got_framework(info.dli_fname);
+        patch_gx_session_config();
     }
 }
 
@@ -535,7 +589,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 
             FILE *f = fopen(logFilePath, "w");
             if (f) {
-                fprintf(f, "=== PathRedirect v5 Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
+                fprintf(f, "=== PathRedirect v6 Init ===\nRealLib1: %s\nRealLib2: %s\nDocLib: %s\n",
                         realLibPrefix1, realLibPrefix2 ? realLibPrefix2 : "(none)", docLibPrefix);
                 fclose(f);
             }
