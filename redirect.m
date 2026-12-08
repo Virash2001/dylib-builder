@@ -48,17 +48,24 @@ static NSString *cachedDocPath = nil;
 static NSString *nsRealLib1 = nil;
 static NSString *nsRealLib2 = nil;
 static NSString *nsDocLib = nil;
+static NSString *nsGotDataDir = nil;
 
 static char *realLibPrefix1 = NULL;
 static size_t realLibPrefix1Len = 0;
 static char *realLibPrefix2 = NULL;
 static size_t realLibPrefix2Len = 0;
 static char *docLibPrefix = NULL;
+
+static char *bundlePrefix1 = NULL;
+static size_t bundlePrefix1Len = 0;
+static char *bundlePrefix2 = NULL;
+static size_t bundlePrefix2Len = 0;
+static char *gotDataPrefix = NULL;
+
 static char *logFilePath = NULL;
 static int loggedLookups = 0;
 
-static BOOL (*orig_GXDataReady)(id, SEL) = NULL;
-static void (*orig_GXEnsureData)(id, SEL, id) = NULL;
+static NSBundle *(*orig_ODRBundle)(id, SEL) = NULL;
 
 static void pr_log(const char *fmt, ...) {
     if (!logFilePath) return;
@@ -72,19 +79,32 @@ static void pr_log(const char *fmt, ...) {
     fclose(f);
 }
 
-static BOOL is_interesting_path(const char *path) {
-    if (!path) return NO;
-    if (strstr(path, "PathRedirect") || strstr(path, "LoadControl")) return NO;
-    if (strncmp(path, "/System/", 8) == 0 || strncmp(path, "/usr/", 5) == 0 || strncmp(path, "/dev/", 5) == 0) return NO;
-    if (strstr(path, ".rpf") || strstr(path, ".bk2") || strstr(path, "Got") ||
-        strstr(path, "/data") || strstr(path, "asset") || strstr(path, "pack") ||
-        strstr(path, "odr") || strstr(path, "ODR") || strstr(path, "OnDemand")) {
-        return YES;
+static BOOL HasModdedDataDir(void) {
+    if (!nsGotDataDir) return NO;
+    BOOL isDir = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:nsGotDataDir isDirectory:&isDir] && isDir) {
+        NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:nsGotDataDir error:nil];
+        return items.count > 0;
     }
     return NO;
 }
 
-static NSString *RewriteObjCPath(NSString *path, const char *tag) {
+static NSString *ResolveGotDataFile(NSString *name, NSString *ext, NSString *subpath) {
+    if (!nsGotDataDir || !name) return nil;
+    NSString *fileName = (ext && ext.length > 0) ? [name stringByAppendingPathExtension:ext] : name;
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    if (subpath && subpath.length > 0) {
+        NSString *p1 = [[nsGotDataDir stringByAppendingPathComponent:subpath] stringByAppendingPathComponent:fileName];
+        if ([fm fileExistsAtPath:p1]) return p1;
+    }
+    NSString *p2 = [nsGotDataDir stringByAppendingPathComponent:fileName];
+    if ([fm fileExistsAtPath:p2]) return p2;
+
+    return nil;
+}
+
+static NSString *RewriteObjCPath(NSString *path) {
     if (!path || !nsDocLib) return path;
     NSString *matched = nil;
     if (nsRealLib1 && [path hasPrefix:nsRealLib1]) {
@@ -102,21 +122,46 @@ static NSString *RewriteObjCPath(NSString *path, const char *tag) {
 }
 
 static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) {
-    if (!path || !docLibPrefix) return path;
+    if (!path) return path;
 
-    const char *matched_rest = NULL;
-    if (realLibPrefix1 && strncmp(path, realLibPrefix1, realLibPrefix1Len) == 0) {
-        char next = path[realLibPrefix1Len];
-        if (next == '\0' || next == '/') matched_rest = path + realLibPrefix1Len;
-    } else if (realLibPrefix2 && strncmp(path, realLibPrefix2, realLibPrefix2Len) == 0) {
-        char next = path[realLibPrefix2Len];
-        if (next == '\0' || next == '/') matched_rest = path + realLibPrefix2Len;
+    if (docLibPrefix) {
+        const char *matched_rest = NULL;
+        if (realLibPrefix1 && strncmp(path, realLibPrefix1, realLibPrefix1Len) == 0) {
+            char next = path[realLibPrefix1Len];
+            if (next == '\0' || next == '/') matched_rest = path + realLibPrefix1Len;
+        } else if (realLibPrefix2 && strncmp(path, realLibPrefix2, realLibPrefix2Len) == 0) {
+            char next = path[realLibPrefix2Len];
+            if (next == '\0' || next == '/') matched_rest = path + realLibPrefix2Len;
+        }
+        if (matched_rest) {
+            snprintf(buf, bufsize, "%s%s", docLibPrefix, matched_rest);
+            return buf;
+        }
     }
 
-    if (matched_rest) {
-        snprintf(buf, bufsize, "%s%s", docLibPrefix, matched_rest);
-        return buf;
+    if (gotDataPrefix) {
+        const char *brest = NULL;
+        if (bundlePrefix1 && strncmp(path, bundlePrefix1, bundlePrefix1Len) == 0 && path[bundlePrefix1Len] == '/') {
+            brest = path + bundlePrefix1Len + 1;
+        } else if (bundlePrefix2 && strncmp(path, bundlePrefix2, bundlePrefix2Len) == 0 && path[bundlePrefix2Len] == '/') {
+            brest = path + bundlePrefix2Len + 1;
+        }
+
+        if (brest && brest[0] != '\0') {
+            const char *rel = (strncmp(brest, "data/", 5) == 0) ? (brest + 5) : brest;
+            if (rel[0] != '\0') {
+                snprintf(buf, bufsize, "%s/%s", gotDataPrefix, rel);
+                if (access(buf, F_OK) == 0) {
+                    if (loggedLookups < 60) {
+                        loggedLookups++;
+                        pr_log("[GotMap] %s -> %s", path, buf);
+                    }
+                    return buf;
+                }
+            }
+        }
     }
+
     return path;
 }
 
@@ -163,13 +208,7 @@ static NSString *my_NSHomeDirectory(void) {
 
 static FILE *my_fopen(const char *path, const char *mode) {
     char buf[PATH_MAX];
-    const char *rpath = redirect_c_path(path, buf, sizeof(buf));
-    FILE *res = fopen(rpath, mode);
-    if (loggedLookups < 80 && is_interesting_path(rpath)) {
-        loggedLookups++;
-        pr_log("[C fopen] %s -> %p", rpath, (void *)res);
-    }
-    return res;
+    return fopen(redirect_c_path(path, buf, sizeof(buf)), mode);
 }
 
 static int my_open(const char *path, int oflag, ...) {
@@ -182,51 +221,30 @@ static int my_open(const char *path, int oflag, ...) {
     }
     char buf[PATH_MAX];
     const char *rpath = redirect_c_path(path, buf, sizeof(buf));
-    int fd = (oflag & O_CREAT) ? open(rpath, oflag, mode) : open(rpath, oflag);
-    if (loggedLookups < 80 && is_interesting_path(rpath)) {
-        loggedLookups++;
-        pr_log("[C open] %s -> fd=%d", rpath, fd);
+    if (oflag & O_CREAT) {
+        return open(rpath, oflag, mode);
     }
-    return fd;
+    return open(rpath, oflag);
 }
 
 static int my_stat(const char *path, struct stat *st) {
     char buf[PATH_MAX];
-    const char *rpath = redirect_c_path(path, buf, sizeof(buf));
-    int rc = stat(rpath, st);
-    if (loggedLookups < 80 && is_interesting_path(rpath)) {
-        loggedLookups++;
-        pr_log("[C stat] %s -> rc=%d", rpath, rc);
-    }
-    return rc;
+    return stat(redirect_c_path(path, buf, sizeof(buf)), st);
 }
 
 static int my_lstat(const char *path, struct stat *st) {
     char buf[PATH_MAX];
-    const char *rpath = redirect_c_path(path, buf, sizeof(buf));
-    return lstat(rpath, st);
+    return lstat(redirect_c_path(path, buf, sizeof(buf)), st);
 }
 
 static int my_access(const char *path, int amode) {
     char buf[PATH_MAX];
-    const char *rpath = redirect_c_path(path, buf, sizeof(buf));
-    int rc = access(rpath, amode);
-    if (loggedLookups < 80 && is_interesting_path(rpath)) {
-        loggedLookups++;
-        pr_log("[C access] %s -> rc=%d", rpath, rc);
-    }
-    return rc;
+    return access(redirect_c_path(path, buf, sizeof(buf)), amode);
 }
 
 static DIR *my_opendir(const char *path) {
     char buf[PATH_MAX];
-    const char *rpath = redirect_c_path(path, buf, sizeof(buf));
-    DIR *d = opendir(rpath);
-    if (loggedLookups < 80 && is_interesting_path(rpath)) {
-        loggedLookups++;
-        pr_log("[C opendir] %s -> %p", rpath, (void *)d);
-    }
-    return d;
+    return opendir(redirect_c_path(path, buf, sizeof(buf)));
 }
 
 static void *lookup_replacement(const char *sym_name) {
@@ -256,152 +274,64 @@ static BOOL write_got_slot(void **slot, void *new_val) {
     return NO;
 }
 
-static void log_imp_owner(Class cls, const char *selName, BOOL isClassMethod) {
-    if (!cls) return;
-    SEL s = sel_registerName(selName);
-    Method m = isClassMethod ? class_getClassMethod(cls, s) : class_getInstanceMethod(cls, s);
-    if (!m) {
-        pr_log("  %s %s.%s -> (not found)", isClassMethod ? "+" : "-", class_getName(cls), selName);
+static void my_conditionallyBeginAccessing(id self, SEL _cmd, void (^completionHandler)(BOOL resourcesAvailable)) {
+    NSSet *tags = ((NSSet *(*)(id, SEL))objc_msgSend)(self, sel_registerName("tags"));
+    pr_log("[ODR] conditionallyBeginAccessingResources tags=%s -> YES", tags ? tags.description.UTF8String : "(nil)");
+    if (completionHandler) {
+        completionHandler(YES);
+    }
+}
+
+static void my_beginAccessing(id self, SEL _cmd, void (^completionHandler)(NSError * _Nullable error)) {
+    NSSet *tags = ((NSSet *(*)(id, SEL))objc_msgSend)(self, sel_registerName("tags"));
+    pr_log("[ODR] beginAccessingResources tags=%s -> nil (success)", tags ? tags.description.UTF8String : "(nil)");
+    if (completionHandler) {
+        completionHandler(nil);
+    }
+}
+
+static void my_endAccessing(id self, SEL _cmd) {
+    pr_log("[ODR] endAccessingResources");
+}
+
+static NSBundle *my_ODRBundle(id self, SEL _cmd) {
+    NSBundle *b = orig_ODRBundle ? orig_ODRBundle(self, _cmd) : nil;
+    return b ? b : [NSBundle mainBundle];
+}
+
+static NSProgress *my_ODRProgress(id self, SEL _cmd) {
+    NSProgress *p = [NSProgress progressWithTotalUnitCount:100];
+    p.completedUnitCount = 100;
+    return p;
+}
+
+static void hook_odr_requests(void) {
+    if (!HasModdedDataDir()) {
+        pr_log("[ODR] Got/data not found, skipping ODR hook");
         return;
     }
-    IMP imp = method_getImplementation(m);
-    Dl_info info;
-    const char *owner = "(unknown)";
-    if (dladdr((void *)imp, &info) && info.dli_fname) {
-        const char *slash = strrchr(info.dli_fname, '/');
-        owner = slash ? slash + 1 : info.dli_fname;
-    }
-    pr_log("  %s %s.%s -> %s", isClassMethod ? "+" : "-", class_getName(cls), selName, owner);
-}
-
-static void check_hooks_and_got_strings(const char *gotPath) {
-    pr_log("=== Checking Method Owners ===");
     Class odrCls = objc_getClass("NSBundleResourceRequest");
-    log_imp_owner(odrCls, "initWithTags:", NO);
-    log_imp_owner(odrCls, "initWithTags:bundle:", NO);
-    log_imp_owner(odrCls, "conditionallyBeginAccessingResourcesWithCompletionHandler:", NO);
-    log_imp_owner(odrCls, "beginAccessingResourcesWithCompletionHandler:", NO);
-    log_imp_owner(odrCls, "endAccessingResources", NO);
-    log_imp_owner(odrCls, "bundle", NO);
+    if (!odrCls) return;
 
-    Class bdlCls = objc_getClass("NSBundle");
-    log_imp_owner(bdlCls, "pathForResource:ofType:", NO);
-    log_imp_owner(bdlCls, "pathForResource:ofType:inDirectory:", NO);
-    log_imp_owner(bdlCls, "URLForResource:withExtension:", NO);
-    log_imp_owner(bdlCls, "URLForResource:withExtension:subdirectory:", NO);
-    log_imp_owner(bdlCls, "resourcePath", NO);
-    log_imp_owner(bdlCls, "resourceURL", NO);
+    Method mCond = class_getInstanceMethod(odrCls, sel_registerName("conditionallyBeginAccessingResourcesWithCompletionHandler:"));
+    if (mCond) method_setImplementation(mCond, (IMP)my_conditionallyBeginAccessing);
 
-    Class mhCls = objc_getClass("GXMetricsHelper");
-    if (mhCls && class_getClassMethod(mhCls, sel_registerName("activate"))) {
-        pr_log("Calling +[GXMetricsHelper activate]...");
-        ((void (*)(id, SEL))objc_msgSend)((id)mhCls, sel_registerName("activate"));
-        pr_log("=== Method Owners After Activate ===");
-        log_imp_owner(odrCls, "conditionallyBeginAccessingResourcesWithCompletionHandler:", NO);
-        log_imp_owner(odrCls, "beginAccessingResourcesWithCompletionHandler:", NO);
-        log_imp_owner(bdlCls, "pathForResource:ofType:", NO);
-        log_imp_owner(bdlCls, "URLForResource:withExtension:", NO);
+    Method mBegin = class_getInstanceMethod(odrCls, sel_registerName("beginAccessingResourcesWithCompletionHandler:"));
+    if (mBegin) method_setImplementation(mBegin, (IMP)my_beginAccessing);
+
+    Method mEnd = class_getInstanceMethod(odrCls, sel_registerName("endAccessingResources"));
+    if (mEnd) method_setImplementation(mEnd, (IMP)my_endAccessing);
+
+    Method mBundle = class_getInstanceMethod(odrCls, sel_registerName("bundle"));
+    if (mBundle && !orig_ODRBundle) {
+        orig_ODRBundle = (NSBundle *(*)(id, SEL))method_getImplementation(mBundle);
+        method_setImplementation(mBundle, (IMP)my_ODRBundle);
     }
 
-    FILE *f = fopen(gotPath, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz > 0 && sz < 5 * 1024 * 1024) {
-        uint8_t *data = (uint8_t *)malloc(sz);
-        if (data) {
-            fread(data, 1, sz, f);
-            pr_log("=== Got.framework Strings ===");
-            long start = -1;
-            int count = 0;
-            for (long i = 0; i < sz && count < 180; i++) {
-                uint8_t c = data[i];
-                if (c >= 32 && c <= 126) {
-                    if (start < 0) start = i;
-                } else {
-                    if (start >= 0 && (i - start) >= 5 && (i - start) < 160) {
-                        data[i] = 0;
-                        const char *s = (const char *)(data + start);
-                        if (strncmp(s, "_OBJC_", 6) != 0 && strncmp(s, "__", 2) != 0 &&
-                            strncmp(s, "@\"", 2) != 0 && strncmp(s, "v16@", 4) != 0 &&
-                            strncmp(s, "v24@", 4) != 0 && strncmp(s, "@16@", 4) != 0) {
-                            pr_log("  S: %s", s);
-                            count++;
-                        }
-                    }
-                    start = -1;
-                }
-            }
-            free(data);
-        }
-    }
-    fclose(f);
-}
+    Method mProg = class_getInstanceMethod(odrCls, sel_registerName("progress"));
+    if (mProg) method_setImplementation(mProg, (IMP)my_ODRProgress);
 
-static BOOL HasModdedDataDir(void) {
-    if (!nsDocLib) return NO;
-    NSString *dataDir = [nsDocLib stringByAppendingPathComponent:@"Application Support/Got/data"];
-    BOOL isDir = NO;
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dataDir isDirectory:&isDir] && isDir) {
-        NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dataDir error:nil];
-        return items.count > 0;
-    }
-    return NO;
-}
-
-static BOOL my_GXDataReady(id self, SEL _cmd) {
-    BOOL orig = orig_GXDataReady ? orig_GXDataReady(self, _cmd) : NO;
-    if (!orig && HasModdedDataDir()) return YES;
-    return orig;
-}
-
-static void my_GXEnsureData(id self, SEL _cmd, id completion) {
-    if (orig_GXEnsureData) {
-        orig_GXEnsureData(self, _cmd, completion);
-    }
-}
-
-static void patch_gx_session_config(void) {
-    Class cfgCls = objc_getClass("GXSessionConfig");
-    if (!cfgCls) return;
-
-    Method mReady = class_getInstanceMethod(cfgCls, sel_registerName("dataReady"));
-    if (mReady && !orig_GXDataReady) {
-        orig_GXDataReady = (BOOL (*)(id, SEL))method_getImplementation(mReady);
-        method_setImplementation(mReady, (IMP)my_GXDataReady);
-    }
-
-    Method mEnsure = class_getInstanceMethod(cfgCls, sel_registerName("ensureDataWithCompletion:"));
-    if (mEnsure && !orig_GXEnsureData) {
-        orig_GXEnsureData = (void (*)(id, SEL, id))method_getImplementation(mEnsure);
-        method_setImplementation(mEnsure, (IMP)my_GXEnsureData);
-    }
-
-    id cfg = ((id (*)(id, SEL))objc_msgSend)((id)cfgCls, sel_registerName("shared"));
-    if (!cfg) return;
-
-    NSString *basePath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("basePath"));
-    NSString *dataPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("dataPath"));
-    NSString *sentinelPath = ((NSString *(*)(id, SEL))objc_msgSend)(cfg, sel_registerName("sentinelPath"));
-
-    NSString *newBase = RewriteObjCPath(basePath, NULL);
-    NSString *newData = RewriteObjCPath(dataPath, NULL);
-    NSString *newSentinel = RewriteObjCPath(sentinelPath, NULL);
-
-    if (newBase) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setBasePath:"), newBase);
-    if (newSentinel) ((void (*)(id, SEL, NSString *))objc_msgSend)(cfg, sel_registerName("setSentinelPath:"), newSentinel);
-
-    Ivar dpIvar = class_getInstanceVariable(cfgCls, "_dataPath");
-    if (dpIvar && newData) {
-        object_setIvar(cfg, dpIvar, newData);
-    }
-
-    if (HasModdedDataDir() && newSentinel && ![[NSFileManager defaultManager] fileExistsAtPath:newSentinel]) {
-        [[NSFileManager defaultManager] createFileAtPath:newSentinel contents:[NSData data] attributes:nil];
-    }
-
-    ((void (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("_startValidation"));
+    pr_log("[ODR] Hooked NSBundleResourceRequest -> ready!");
 }
 
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
@@ -551,11 +481,6 @@ static void on_image_added(const struct mach_header *header, intptr_t slide) {
     if (strstr(info.dli_fname, "PathRedirect") != NULL) return;
 
     rebind_chained_fixups(header, info.dli_fname);
-
-    if (strstr(info.dli_fname, "/Got.framework/") != NULL) {
-        patch_gx_session_config();
-        check_hooks_and_got_strings(info.dli_fname);
-    }
 }
 
 static void swz_method(Class cls, SEL origSel, SEL swizSel) {
@@ -575,40 +500,83 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
     }
 }
 
+@implementation NSBundle (PathRedirectBundle)
+- (NSString *)swz_pathForResource:(NSString *)name ofType:(NSString *)ext {
+    NSString *res = [self swz_pathForResource:name ofType:ext];
+    if (!res) {
+        res = ResolveGotDataFile(name, ext, nil);
+        if (res && loggedLookups < 60) {
+            loggedLookups++;
+            pr_log("[Bundle path] %s.%s -> %s", name.UTF8String, ext ? ext.UTF8String : "", res.UTF8String);
+        }
+    }
+    return res;
+}
+
+- (NSString *)swz_pathForResource:(NSString *)name ofType:(NSString *)ext inDirectory:(NSString *)subpath {
+    NSString *res = [self swz_pathForResource:name ofType:ext inDirectory:subpath];
+    if (!res) {
+        res = ResolveGotDataFile(name, ext, subpath);
+        if (res && loggedLookups < 60) {
+            loggedLookups++;
+            pr_log("[Bundle pathDir] %s/%s.%s -> %s", subpath ? subpath.UTF8String : "", name.UTF8String, ext ? ext.UTF8String : "", res.UTF8String);
+        }
+    }
+    return res;
+}
+
+- (NSURL *)swz_URLForResource:(NSString *)name withExtension:(NSString *)ext {
+    NSURL *res = [self swz_URLForResource:name withExtension:ext];
+    if (!res) {
+        NSString *p = ResolveGotDataFile(name, ext, nil);
+        if (p) res = [NSURL fileURLWithPath:p];
+    }
+    return res;
+}
+
+- (NSURL *)swz_URLForResource:(NSString *)name withExtension:(NSString *)ext subdirectory:(NSString *)subpath {
+    NSURL *res = [self swz_URLForResource:name withExtension:ext subdirectory:subpath];
+    if (!res) {
+        NSString *p = ResolveGotDataFile(name, ext, subpath);
+        if (p) res = [NSURL fileURLWithPath:p];
+    }
+    return res;
+}
+@end
+
 @implementation NSString (PathRedirectTilde)
 - (NSString *)swz_stringByExpandingTildeInPath {
-    NSString *res = [self swz_stringByExpandingTildeInPath];
-    return RewriteObjCPath(res, NULL);
+    return RewriteObjCPath([self swz_stringByExpandingTildeInPath]);
 }
 @end
 
 @implementation NSURL (PathRedirectURL)
 - (instancetype)swz_initFileURLWithPath:(NSString *)path {
-    return [self swz_initFileURLWithPath:RewriteObjCPath(path, NULL)];
+    return [self swz_initFileURLWithPath:RewriteObjCPath(path)];
 }
 - (instancetype)swz_initFileURLWithPath:(NSString *)path isDirectory:(BOOL)isDir {
-    return [self swz_initFileURLWithPath:RewriteObjCPath(path, NULL) isDirectory:isDir];
+    return [self swz_initFileURLWithPath:RewriteObjCPath(path) isDirectory:isDir];
 }
 @end
 
 @implementation NSData (PathRedirectData)
 - (instancetype)swz_initWithContentsOfFile:(NSString *)path {
-    return [self swz_initWithContentsOfFile:RewriteObjCPath(path, NULL)];
+    return [self swz_initWithContentsOfFile:RewriteObjCPath(path)];
 }
 - (instancetype)swz_initWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)readOptionsMask error:(NSError * _Nullable *)errorPtr {
-    return [self swz_initWithContentsOfFile:RewriteObjCPath(path, NULL) options:readOptionsMask error:errorPtr];
+    return [self swz_initWithContentsOfFile:RewriteObjCPath(path) options:readOptionsMask error:errorPtr];
 }
 @end
 
 @implementation NSFileHandle (PathRedirectHandle)
 + (instancetype)swz_fileHandleForReadingAtPath:(NSString *)path {
-    return [self swz_fileHandleForReadingAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_fileHandleForReadingAtPath:RewriteObjCPath(path)];
 }
 + (instancetype)swz_fileHandleForWritingAtPath:(NSString *)path {
-    return [self swz_fileHandleForWritingAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_fileHandleForWritingAtPath:RewriteObjCPath(path)];
 }
 + (instancetype)swz_fileHandleForUpdatingAtPath:(NSString *)path {
-    return [self swz_fileHandleForUpdatingAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_fileHandleForUpdatingAtPath:RewriteObjCPath(path)];
 }
 @end
 
@@ -624,10 +592,12 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
             NSString *sandboxRoot = [cachedDocPath stringByDeletingLastPathComponent];
             NSString *realLib = [sandboxRoot stringByAppendingPathComponent:@"Library"];
             NSString *docLib = [cachedDocPath stringByAppendingPathComponent:@"Library"];
+            NSString *gotData = [docLib stringByAppendingPathComponent:@"Application Support/Got/data"];
             NSString *logPath = [cachedDocPath stringByAppendingPathComponent:@"PathRedirect.log"];
 
             nsRealLib1 = [realLib copy];
             nsDocLib = [docLib copy];
+            nsGotDataDir = [gotData copy];
 
             realLibPrefix1 = strdup(realLib.UTF8String);
             realLibPrefix1Len = strlen(realLibPrefix1);
@@ -645,17 +615,42 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
             }
 
             docLibPrefix = strdup(docLib.UTF8String);
+            gotDataPrefix = strdup(gotData.UTF8String);
             logFilePath = strdup(logPath.UTF8String);
+
+            NSString *bPath = [[NSBundle mainBundle] bundlePath];
+            if (bPath) {
+                bundlePrefix1 = strdup(bPath.UTF8String);
+                bundlePrefix1Len = strlen(bundlePrefix1);
+                if ([bPath hasPrefix:@"/private/var/"]) {
+                    NSString *bVar = [bPath substringFromIndex:8];
+                    bundlePrefix2 = strdup(bVar.UTF8String);
+                    bundlePrefix2Len = strlen(bundlePrefix2);
+                } else if ([bPath hasPrefix:@"/var/"]) {
+                    NSString *bPriv = [@"/private" stringByAppendingString:bPath];
+                    bundlePrefix2 = strdup(bPriv.UTF8String);
+                    bundlePrefix2Len = strlen(bundlePrefix2);
+                }
+            }
 
             FILE *f = fopen(logFilePath, "w");
             if (f) {
-                fprintf(f, "=== PathRedirect v7 Init ===\nDocLib: %s\n", docLibPrefix);
+                fprintf(f, "=== PathRedirect v8 Init ===\nGotData: %s\nBundle: %s\n",
+                        gotDataPrefix, bundlePrefix1 ? bundlePrefix1 : "(nil)");
                 fclose(f);
             }
 
             GetRedirectedPath(NSCachesDirectory);
             GetRedirectedPath(NSApplicationSupportDirectory);
         }
+
+        hook_odr_requests();
+
+        Class bdlCls = [NSBundle class];
+        swz_method(bdlCls, @selector(pathForResource:ofType:), @selector(swz_pathForResource:ofType:));
+        swz_method(bdlCls, @selector(pathForResource:ofType:inDirectory:), @selector(swz_pathForResource:ofType:inDirectory:));
+        swz_method(bdlCls, @selector(URLForResource:withExtension:), @selector(swz_URLForResource:withExtension:));
+        swz_method(bdlCls, @selector(URLForResource:withExtension:subdirectory:), @selector(swz_URLForResource:withExtension:subdirectory:));
 
         Class fmCls = [NSFileManager class];
         swz_method(fmCls, @selector(URLsForDirectory:inDomains:), @selector(swz_URLsForDirectory:inDomains:));
@@ -713,67 +708,55 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 }
 
 - (BOOL)swz_fileExistsAtPath:(NSString *)path {
-    NSString *rp = RewriteObjCPath(path, NULL);
-    BOOL res = [self swz_fileExistsAtPath:rp];
-    if (loggedLookups < 80 && is_interesting_path(rp.UTF8String)) {
-        loggedLookups++;
-        pr_log("[FM exists] %s -> %d", rp.UTF8String, res);
-    }
-    return res;
+    return [self swz_fileExistsAtPath:RewriteObjCPath(path)];
 }
 
 - (BOOL)swz_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
-    NSString *rp = RewriteObjCPath(path, NULL);
-    BOOL res = [self swz_fileExistsAtPath:rp isDirectory:isDirectory];
-    if (loggedLookups < 80 && is_interesting_path(rp.UTF8String)) {
-        loggedLookups++;
-        pr_log("[FM existsDir] %s -> %d", rp.UTF8String, res);
-    }
-    return res;
+    return [self swz_fileExistsAtPath:RewriteObjCPath(path) isDirectory:isDirectory];
 }
 
 - (BOOL)swz_isReadableFileAtPath:(NSString *)path {
-    return [self swz_isReadableFileAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_isReadableFileAtPath:RewriteObjCPath(path)];
 }
 
 - (NSArray<NSString *> *)swz_contentsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    return [self swz_contentsOfDirectoryAtPath:RewriteObjCPath(path, NULL) error:error];
+    return [self swz_contentsOfDirectoryAtPath:RewriteObjCPath(path) error:error];
 }
 
 - (NSArray<NSString *> *)swz_subpathsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    return [self swz_subpathsOfDirectoryAtPath:RewriteObjCPath(path, NULL) error:error];
+    return [self swz_subpathsOfDirectoryAtPath:RewriteObjCPath(path) error:error];
 }
 
 - (NSArray<NSString *> *)swz_subpathsAtPath:(NSString *)path {
-    return [self swz_subpathsAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_subpathsAtPath:RewriteObjCPath(path)];
 }
 
 - (NSDictionary<NSFileAttributeKey, id> *)swz_attributesOfItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    return [self swz_attributesOfItemAtPath:RewriteObjCPath(path, NULL) error:error];
+    return [self swz_attributesOfItemAtPath:RewriteObjCPath(path) error:error];
 }
 
 - (BOOL)swz_createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes error:(NSError * _Nullable *)error {
-    return [self swz_createDirectoryAtPath:RewriteObjCPath(path, NULL) withIntermediateDirectories:createIntermediates attributes:attributes error:error];
+    return [self swz_createDirectoryAtPath:RewriteObjCPath(path) withIntermediateDirectories:createIntermediates attributes:attributes error:error];
 }
 
 - (BOOL)swz_removeItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    return [self swz_removeItemAtPath:RewriteObjCPath(path, NULL) error:error];
+    return [self swz_removeItemAtPath:RewriteObjCPath(path) error:error];
 }
 
 - (BOOL)swz_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError * _Nullable *)error {
-    return [self swz_copyItemAtPath:RewriteObjCPath(srcPath, NULL) toPath:RewriteObjCPath(dstPath, NULL) error:error];
+    return [self swz_copyItemAtPath:RewriteObjCPath(srcPath) toPath:RewriteObjCPath(dstPath) error:error];
 }
 
 - (BOOL)swz_moveItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError * _Nullable *)error {
-    return [self swz_moveItemAtPath:RewriteObjCPath(srcPath, NULL) toPath:RewriteObjCPath(dstPath, NULL) error:error];
+    return [self swz_moveItemAtPath:RewriteObjCPath(srcPath) toPath:RewriteObjCPath(dstPath) error:error];
 }
 
 - (NSData *)swz_contentsAtPath:(NSString *)path {
-    return [self swz_contentsAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_contentsAtPath:RewriteObjCPath(path)];
 }
 
 - (NSDirectoryEnumerator<NSString *> *)swz_enumeratorAtPath:(NSString *)path {
-    return [self swz_enumeratorAtPath:RewriteObjCPath(path, NULL)];
+    return [self swz_enumeratorAtPath:RewriteObjCPath(path)];
 }
 
 @end
