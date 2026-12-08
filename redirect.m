@@ -61,9 +61,11 @@ static size_t bundlePrefix1Len = 0;
 static char *bundlePrefix2 = NULL;
 static size_t bundlePrefix2Len = 0;
 static char *gotDataPrefix = NULL;
+static size_t gotDataPrefixLen = 0;
 
 static char *logFilePath = NULL;
 static int loggedLookups = 0;
+static BOOL odrTriggered = NO;
 
 static NSBundle *(*orig_ODRBundle)(id, SEL) = NULL;
 
@@ -79,15 +81,20 @@ static void pr_log(const char *fmt, ...) {
     fclose(f);
 }
 
-static BOOL is_interesting_path(const char *path) {
+static BOOL is_protected_path(NSString *path) {
+    if (!path) return NO;
+    if ([path containsString:@"Application Support/Got"] || [path containsString:@"/Documents/Library"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL is_interesting_c_path(const char *path) {
     if (!path) return NO;
     if (strstr(path, "PathRedirect") || strstr(path, "LoadControl")) return NO;
     if (strncmp(path, "/System/", 8) == 0 || strncmp(path, "/usr/", 5) == 0 || strncmp(path, "/dev/", 5) == 0) return NO;
-    if (strstr(path, ".rpf") || strstr(path, ".bk2") || strstr(path, ".pk") ||
-        strstr(path, "Got") || strstr(path, "odr") || strstr(path, "ODR") ||
-        strstr(path, "audio") || strstr(path, "content") || strstr(path, "cutscene") ||
-        strstr(path, "grass") || strstr(path, "psocache") || strstr(path, "redemption") ||
-        strstr(path, "cero") || strstr(path, "base")) {
+    if (odrTriggered) return YES;
+    if (strstr(path, ".rpf") || strstr(path, ".bk2") || strstr(path, ".pk") || strstr(path, "Got")) {
         return YES;
     }
     return NO;
@@ -164,6 +171,20 @@ static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) 
     }
 
     if (gotDataPrefix) {
+        if (strncmp(path, gotDataPrefix, gotDataPrefixLen) == 0 && strncmp(path + gotDataPrefixLen, "/data/", 6) == 0) {
+            if (access(path, F_OK) != 0) {
+                const char *tail = path + gotDataPrefixLen + 6;
+                snprintf(buf, bufsize, "%s/%s", gotDataPrefix, tail);
+                if (access(buf, F_OK) == 0) {
+                    if (loggedLookups < 120) {
+                        loggedLookups++;
+                        pr_log("[GotSubMap] %s -> %s", path, buf);
+                    }
+                    return buf;
+                }
+            }
+        }
+
         const char *brest = NULL;
         if (bundlePrefix1 && strncmp(path, bundlePrefix1, bundlePrefix1Len) == 0 && path[bundlePrefix1Len] == '/') {
             brest = path + bundlePrefix1Len + 1;
@@ -176,7 +197,7 @@ static const char *redirect_c_path(const char *path, char *buf, size_t bufsize) 
             if (rel[0] != '\0') {
                 snprintf(buf, bufsize, "%s/%s", gotDataPrefix, rel);
                 if (access(buf, F_OK) == 0) {
-                    if (loggedLookups < 100) {
+                    if (loggedLookups < 120) {
                         loggedLookups++;
                         pr_log("[GotMap] %s -> %s", path, buf);
                     }
@@ -234,7 +255,7 @@ static FILE *my_fopen(const char *path, const char *mode) {
     char buf[PATH_MAX];
     const char *rpath = redirect_c_path(path, buf, sizeof(buf));
     FILE *res = fopen(rpath, mode);
-    if (loggedLookups < 100 && is_interesting_path(rpath)) {
+    if (loggedLookups < 120 && is_interesting_c_path(rpath)) {
         loggedLookups++;
         pr_log("[C fopen] %s -> %p", rpath, (void *)res);
     }
@@ -252,7 +273,7 @@ static int my_open(const char *path, int oflag, ...) {
     char buf[PATH_MAX];
     const char *rpath = redirect_c_path(path, buf, sizeof(buf));
     int fd = (oflag & O_CREAT) ? open(rpath, oflag, mode) : open(rpath, oflag);
-    if (loggedLookups < 100 && is_interesting_path(rpath)) {
+    if (loggedLookups < 120 && is_interesting_c_path(rpath)) {
         loggedLookups++;
         pr_log("[C open] %s -> fd=%d", rpath, fd);
     }
@@ -263,7 +284,7 @@ static int my_stat(const char *path, struct stat *st) {
     char buf[PATH_MAX];
     const char *rpath = redirect_c_path(path, buf, sizeof(buf));
     int rc = stat(rpath, st);
-    if (loggedLookups < 100 && is_interesting_path(rpath)) {
+    if (loggedLookups < 120 && is_interesting_c_path(rpath)) {
         loggedLookups++;
         pr_log("[C stat] %s -> rc=%d", rpath, rc);
     }
@@ -279,7 +300,7 @@ static int my_access(const char *path, int amode) {
     char buf[PATH_MAX];
     const char *rpath = redirect_c_path(path, buf, sizeof(buf));
     int rc = access(rpath, amode);
-    if (loggedLookups < 100 && is_interesting_path(rpath)) {
+    if (loggedLookups < 120 && is_interesting_c_path(rpath)) {
         loggedLookups++;
         pr_log("[C access] %s -> rc=%d", rpath, rc);
     }
@@ -290,7 +311,7 @@ static DIR *my_opendir(const char *path) {
     char buf[PATH_MAX];
     const char *rpath = redirect_c_path(path, buf, sizeof(buf));
     DIR *d = opendir(rpath);
-    if (loggedLookups < 100 && is_interesting_path(rpath)) {
+    if (loggedLookups < 120 && is_interesting_c_path(rpath)) {
         loggedLookups++;
         pr_log("[C opendir] %s -> %p", rpath, (void *)d);
     }
@@ -325,6 +346,7 @@ static BOOL write_got_slot(void **slot, void *new_val) {
 }
 
 static void my_conditionallyBeginAccessing(id self, SEL _cmd, void (^completionHandler)(BOOL resourcesAvailable)) {
+    odrTriggered = YES;
     NSSet *tags = ((NSSet *(*)(id, SEL))objc_msgSend)(self, sel_registerName("tags"));
     pr_log("[ODR] conditionallyBeginAccessingResources tags=%s -> YES", tags ? tags.description.UTF8String : "(nil)");
     if (completionHandler) {
@@ -333,6 +355,7 @@ static void my_conditionallyBeginAccessing(id self, SEL _cmd, void (^completionH
 }
 
 static void my_beginAccessing(id self, SEL _cmd, void (^completionHandler)(NSError * _Nullable error)) {
+    odrTriggered = YES;
     NSSet *tags = ((NSSet *(*)(id, SEL))objc_msgSend)(self, sel_registerName("tags"));
     pr_log("[ODR] beginAccessingResources tags=%s -> nil (success)", tags ? tags.description.UTF8String : "(nil)");
     if (completionHandler) {
@@ -345,10 +368,11 @@ static void my_endAccessing(id self, SEL _cmd) {
 }
 
 static NSBundle *my_ODRBundle(id self, SEL _cmd) {
+    odrTriggered = YES;
     if (nsGotDataDir && HasModdedDataDir()) {
         NSBundle *gotBdl = [NSBundle bundleWithPath:nsGotDataDir];
         if (gotBdl) {
-            if (loggedLookups < 100) {
+            if (loggedLookups < 120) {
                 loggedLookups++;
                 pr_log("[ODR] bundle -> %s", gotBdl.bundlePath.UTF8String);
             }
@@ -366,10 +390,6 @@ static NSProgress *my_ODRProgress(id self, SEL _cmd) {
 }
 
 static void hook_odr_requests(void) {
-    if (!HasModdedDataDir()) {
-        pr_log("[ODR] Got/data not found, skipping ODR hook");
-        return;
-    }
     Class odrCls = objc_getClass("NSBundleResourceRequest");
     if (!odrCls) return;
 
@@ -391,7 +411,7 @@ static void hook_odr_requests(void) {
     Method mProg = class_getInstanceMethod(odrCls, sel_registerName("progress"));
     if (mProg) method_setImplementation(mProg, (IMP)my_ODRProgress);
 
-    pr_log("[ODR] Hooked NSBundleResourceRequest -> ready!");
+    pr_log("[ODR] Hooked NSBundleResourceRequest (dataPresent=%d)", HasModdedDataDir());
 }
 
 static void rebind_chained_fixups(const struct mach_header *header, const char *path) {
@@ -566,7 +586,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
     if (!res) {
         res = ResolveGotDataFile(name, ext, nil);
     }
-    if (loggedLookups < 100 && name) {
+    if (loggedLookups < 120 && name) {
         loggedLookups++;
         pr_log("[Bundle path] %s.%s -> %s", name.UTF8String, ext ? ext.UTF8String : "", res ? res.UTF8String : "(nil)");
     }
@@ -578,7 +598,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
     if (!res) {
         res = ResolveGotDataFile(name, ext, subpath);
     }
-    if (loggedLookups < 100 && name) {
+    if (loggedLookups < 120 && name) {
         loggedLookups++;
         pr_log("[Bundle pathDir] %s/%s.%s -> %s", subpath ? subpath.UTF8String : "", name.UTF8String, ext ? ext.UTF8String : "", res ? res.UTF8String : "(nil)");
     }
@@ -591,7 +611,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
         NSString *p = ResolveGotDataFile(name, ext, nil);
         if (p) res = [NSURL fileURLWithPath:p];
     }
-    if (loggedLookups < 100 && name) {
+    if (loggedLookups < 120 && name) {
         loggedLookups++;
         pr_log("[Bundle URL] %s.%s -> %s", name.UTF8String, ext ? ext.UTF8String : "", res ? res.path.UTF8String : "(nil)");
     }
@@ -604,7 +624,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
         NSString *p = ResolveGotDataFile(name, ext, subpath);
         if (p) res = [NSURL fileURLWithPath:p];
     }
-    if (loggedLookups < 100 && name) {
+    if (loggedLookups < 120 && name) {
         loggedLookups++;
         pr_log("[Bundle URLDir] %s/%s.%s -> %s", subpath ? subpath.UTF8String : "", name.UTF8String, ext ? ext.UTF8String : "", res ? res.path.UTF8String : "(nil)");
     }
@@ -616,7 +636,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
     if ((!res || res.count == 0) && nsGotDataDir && [self.bundlePath isEqualToString:nsGotDataDir] && [subpath isEqualToString:@"data"]) {
         res = [self swz_pathsForResourcesOfType:ext inDirectory:nil];
     }
-    if (loggedLookups < 100) {
+    if (loggedLookups < 120) {
         loggedLookups++;
         pr_log("[Bundle pathsList] ext=%s dir=%s -> count=%lu", ext ? ext.UTF8String : "*", subpath ? subpath.UTF8String : "", (unsigned long)res.count);
     }
@@ -628,7 +648,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
     if ((!res || res.count == 0) && nsGotDataDir && [self.bundlePath isEqualToString:nsGotDataDir] && [subpath isEqualToString:@"data"]) {
         res = [self swz_URLsForResourcesWithExtension:ext subdirectory:nil];
     }
-    if (loggedLookups < 100) {
+    if (loggedLookups < 120) {
         loggedLookups++;
         pr_log("[Bundle URLsList] ext=%s dir=%s -> count=%lu", ext ? ext.UTF8String : "*", subpath ? subpath.UTF8String : "", (unsigned long)res.count);
     }
@@ -708,6 +728,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 
             docLibPrefix = strdup(docLib.UTF8String);
             gotDataPrefix = strdup(gotData.UTF8String);
+            gotDataPrefixLen = strlen(gotDataPrefix);
             logFilePath = strdup(logPath.UTF8String);
 
             NSString *bPath = [[NSBundle mainBundle] bundlePath];
@@ -727,7 +748,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 
             FILE *f = fopen(logFilePath, "w");
             if (f) {
-                fprintf(f, "=== PathRedirect v9 Init ===\nGotData: %s\nBundle: %s\n",
+                fprintf(f, "=== PathRedirect v10 Init ===\nGotData: %s\nBundle: %s\n",
                         gotDataPrefix, bundlePrefix1 ? bundlePrefix1 : "(nil)");
                 fclose(f);
             }
@@ -758,6 +779,7 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
         swz_method(fmCls, @selector(attributesOfItemAtPath:error:), @selector(swz_attributesOfItemAtPath:error:));
         swz_method(fmCls, @selector(createDirectoryAtPath:withIntermediateDirectories:attributes:error:), @selector(swz_createDirectoryAtPath:withIntermediateDirectories:attributes:error:));
         swz_method(fmCls, @selector(removeItemAtPath:error:), @selector(swz_removeItemAtPath:error:));
+        swz_method(fmCls, @selector(removeItemAtURL:error:), @selector(swz_removeItemAtURL:error:));
         swz_method(fmCls, @selector(copyItemAtPath:toPath:error:), @selector(swz_copyItemAtPath:toPath:error:));
         swz_method(fmCls, @selector(moveItemAtPath:toPath:error:), @selector(swz_moveItemAtPath:toPath:error:));
         swz_method(fmCls, @selector(contentsAtPath:), @selector(swz_contentsAtPath:));
@@ -802,11 +824,23 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 }
 
 - (BOOL)swz_fileExistsAtPath:(NSString *)path {
-    return [self swz_fileExistsAtPath:RewriteObjCPath(path)];
+    NSString *rp = RewriteObjCPath(path);
+    BOOL res = [self swz_fileExistsAtPath:rp];
+    if (odrTriggered && loggedLookups < 120 && rp) {
+        loggedLookups++;
+        pr_log("[FM exists] %s -> %d", rp.UTF8String, res);
+    }
+    return res;
 }
 
 - (BOOL)swz_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
-    return [self swz_fileExistsAtPath:RewriteObjCPath(path) isDirectory:isDirectory];
+    NSString *rp = RewriteObjCPath(path);
+    BOOL res = [self swz_fileExistsAtPath:rp isDirectory:isDirectory];
+    if (odrTriggered && loggedLookups < 120 && rp) {
+        loggedLookups++;
+        pr_log("[FM existsDir] %s -> %d", rp.UTF8String, res);
+    }
+    return res;
 }
 
 - (BOOL)swz_isReadableFileAtPath:(NSString *)path {
@@ -834,7 +868,20 @@ static void swz_class_method(Class cls, SEL origSel, SEL swizSel) {
 }
 
 - (BOOL)swz_removeItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    return [self swz_removeItemAtPath:RewriteObjCPath(path) error:error];
+    NSString *rp = RewriteObjCPath(path);
+    if (is_protected_path(rp)) {
+        pr_log("[Protect] Blocked removeItemAtPath: %s", rp.UTF8String);
+        return YES;
+    }
+    return [self swz_removeItemAtPath:rp error:error];
+}
+
+- (BOOL)swz_removeItemAtURL:(NSURL *)URL error:(NSError * _Nullable *)error {
+    if (URL && is_protected_path(URL.path)) {
+        pr_log("[Protect] Blocked removeItemAtURL: %s", URL.path.UTF8String);
+        return YES;
+    }
+    return [self swz_removeItemAtURL:URL error:error];
 }
 
 - (BOOL)swz_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError * _Nullable *)error {
